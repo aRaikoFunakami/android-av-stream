@@ -1,0 +1,141 @@
+"""外への口。偽の adb を通して、サービス全体を動かす。"""
+
+import io
+import time
+
+import pytest
+from conftest import packets, scrcpy_bytes
+from fastapi.testclient import TestClient
+from PIL import Image
+from starlette.websockets import WebSocketDisconnect
+
+from android_av_stream import app as app_module
+from android_av_stream import hub as hub_module
+from android_av_stream.scrcpy import split_nals
+
+KEY = 1 << 62
+
+
+def clip(name, start=0):
+    return [((KEY if i == 0 else 0) | (start + i) * 33_333, d) for i, d in enumerate(packets(name))]
+
+
+@pytest.fixture
+def client(device, monkeypatch):
+    monkeypatch.setattr(app_module, "_hubs", {})
+    monkeypatch.setattr(app_module, "CAPTURE_TIMEOUT", 1.0)
+    monkeypatch.setattr(hub_module, "RETRY_DELAY", 0.2)
+    with TestClient(app_module.app) as c:
+        yield c
+
+
+def shot(ws, **extra):
+    ws.send_json({"type": "capture", "format": "jpeg", "quality": 80, "save": False, **extra})
+    meta = ws.receive_json()
+    return meta, ws.receive_bytes() if meta["type"] == "capture_result" else None
+
+
+def color(jpeg):
+    """JPEG の真ん中の色（BT.601・全範囲として読む。画像を見るソフトと同じ読み方）。"""
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    return image.size, image.getpixel((image.width // 2, image.height // 2))
+
+
+def test_docs_answers_the_health_check(client):
+    assert client.get("/docs").status_code == 200
+
+
+def test_stream_sends_one_nal_per_message(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    expected = [nal for p in packets("red") for nal in split_nals(p)]
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws:
+        assert [ws.receive_bytes() for _ in expected] == expected
+
+
+def test_leaving_a_still_screen_stops_scrcpy(client, device, monkeypatch):
+    """画面が止まっていて送る物が無くても、受け手が離れたら scrcpy を止める。"""
+    monkeypatch.setattr(hub_module, "IDLE_TIMEOUT", 0.05)
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws:
+        ws.receive_bytes()
+    deadline = time.time() + 5
+    while not device.calls("pkill") and time.time() < deadline:
+        time.sleep(0.05)
+    assert device.calls("pkill")
+
+
+@pytest.mark.parametrize("kind", ["stream", "capture"])
+def test_missing_device_is_4004(client, device, kind):
+    device.set(state="gone")
+    with client.websocket_connect(f"/api/ws/{kind}/nope") as ws, pytest.raises(WebSocketDisconnect) as e:
+        ws.receive_text()
+    assert e.value.code == 4004
+
+
+def test_stream_closes_with_an_error_when_video_cannot_start(client, device, monkeypatch):
+    monkeypatch.setattr(hub_module, "MAX_ATTEMPTS", 1)
+    device.set(exits="Could not create encoder")
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws, pytest.raises(WebSocketDisconnect) as e:
+        ws.receive_bytes()
+    assert e.value.code == 1011 and "Could not create encoder" in e.value.reason
+
+
+def test_capture_returns_the_last_frame_with_true_colors(client, device):
+    """回転の前後を続けて流す。返るのは最後の絵で、大きさも色も元のまま。"""
+    device.set(runs=[(scrcpy_bytes(clip("red") + clip("blue", 20)), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        shot(ws)
+        time.sleep(0.5)
+        meta, jpeg = shot(ws)
+    assert (meta["width"], meta["height"], meta["bytes"], meta["path"]) == (240, 320, len(jpeg), None)
+    size, rgb = color(jpeg)
+    assert size == (240, 320)
+    assert all(abs(a - b) <= 6 for a, b in zip(rgb, (0, 0, 255))), rgb
+
+
+def test_capture_red_is_not_shifted(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        _, rgb = color(shot(ws)[1])
+    assert all(abs(a - b) <= 6 for a, b in zip(rgb, (255, 0, 0))), rgb
+
+
+def test_still_screen_falls_back_to_the_current_frame(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        assert shot(ws)[0]["type"] == "capture_result"
+        time.sleep(0.3)
+        assert shot(ws, wait_for_new_frame=True)[0]["type"] == "capture_result"
+
+
+def test_quality_changes_the_size(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        for quality in (0, 101, "80", None):
+            assert shot(ws, quality=quality)[0]["code"] == "BAD_REQUEST"
+        assert shot(ws, quality=1)[0]["type"] == shot(ws, quality=100)[0]["type"] == "capture_result"
+
+
+def test_old_frame_is_not_returned_after_the_video_broke(client, device):
+    """scrcpy が落ちた後に新しい絵が来ないなら、古い絵を今の画面として返さない。"""
+    device.set(runs=[(scrcpy_bytes(clip("red")), True), (scrcpy_bytes([]), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        time.sleep(1.5)
+        assert shot(ws)[0]["code"] == "CAPTURE_TIMEOUT"
+
+
+def test_capture_recovers_after_scrcpy_restarts(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), True), (scrcpy_bytes(clip("blue")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        time.sleep(1.5)
+        assert shot(ws)[0]["width"] == 240
+
+
+@pytest.mark.parametrize("bad", ["not json", "[]", '{"type": "x"}', '{"type": "capture", "save": true}'])
+def test_bad_capture_requests_are_answered(client, device, bad):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        ws.send_text(bad)
+        assert ws.receive_json()["code"] == "BAD_REQUEST"
+        ws.send_json({"type": "capture", "format": "png"})
+        assert ws.receive_json()["code"] == "UNSUPPORTED_FORMAT"

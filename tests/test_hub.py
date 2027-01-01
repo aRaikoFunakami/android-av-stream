@@ -1,0 +1,134 @@
+"""複数の受け手への配り方。"""
+
+import asyncio
+
+import pytest
+
+from android_av_stream import hub as hub_module
+from android_av_stream.hub import GAP, MAX_BACKLOG, Hub, StreamEnded, Subscription
+from android_av_stream.scrcpy import Packet
+
+
+def key(pts):
+    return Packet(pts, True, b"k")
+
+
+def delta(pts):
+    return Packet(pts, False, b"d")
+
+
+class Source:
+    """中身を決めて流す、scrcpy の代わり。end が None なら流し終えても閉じない。"""
+
+    log = "fake"
+
+    def __init__(self, items=(), end=None, error=None):
+        self.items, self.error, self.stopped = list(items), error, False
+        self.more = asyncio.Queue()
+        if end is not None:
+            self.more.put_nowait(None)
+
+    async def start(self):
+        if self.error:
+            raise self.error
+
+    async def packets(self):
+        for p in self.items:
+            yield p
+        while (p := await self.more.get()) is not None:
+            yield p
+
+    async def stop(self):
+        self.stopped = True
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    async def present(serial):
+        pass
+
+    monkeypatch.setattr(hub_module, "require_device", present)
+    monkeypatch.setattr(hub_module, "RETRY_DELAY", 0)
+    monkeypatch.setattr(hub_module, "IDLE_TIMEOUT", 0.05)
+
+
+async def take(subscription, n):
+    got = []
+    async with asyncio.timeout(2):
+        async for p in subscription:
+            got.append(p)
+            if len(got) == n:
+                return got
+
+
+async def test_late_joiner_starts_from_the_last_keyframe():
+    source = Source([key(1), delta(2), key(3), delta(4)])
+    hub = Hub("s", lambda: source)
+    async with hub.subscribe() as a:
+        assert [p.pts for p in await take(a, 4)] == [1, 2, 3, 4]
+        async with hub.subscribe() as b:
+            source.more.put_nowait(delta(5))
+            assert [p.pts for p in await take(b, 3)] == [3, 4, 5]
+    await hub.close()
+
+
+def test_slow_reader_skips_to_the_next_keyframe():
+    """途中のコマだけを捨てて続けると、次のキーフレームまで絵が崩れる。"""
+    s = Subscription([])
+    s.put(delta(0))  # キーフレームより前は渡さない
+    s.put(key(1))
+    for i in range(MAX_BACKLOG + 5):
+        s.put(delta(2 + i))
+    assert not s._queue
+    s.put(key(999))
+    s.put(delta(1000))
+    assert [p.pts for p in s._queue] == [999, 1000]
+
+
+async def test_restarts_and_marks_the_gap():
+    sources = [Source([key(1)], end=True), Source([key(2)])]
+    made = iter(sources)
+    hub = Hub("s", lambda: next(made))
+    async with hub.subscribe() as a:
+        assert await take(a, 2) == [GAP, key(2)]  # 途切れる前の絵は、読まれていなくても渡さない
+    await hub.close()
+    assert all(s.stopped for s in sources)
+
+
+async def test_gives_up_with_the_reason():
+    made = []
+
+    def source():
+        made.append(Source(error=ConnectionError("no encoder")))
+        return made[-1]
+
+    hub = Hub("s", source)
+    async with hub.subscribe() as a:
+        with pytest.raises(StreamEnded, match="no encoder"):
+            await take(a, 99)
+    assert len(made) == hub_module.MAX_ATTEMPTS and all(s.stopped for s in made)
+    made.clear()
+    async with hub.subscribe() as b:  # あきらめた後でも、次の受け手が来たらまた試す
+        with pytest.raises(StreamEnded):
+            await take(b, 99)
+    assert made
+
+
+async def test_stops_when_nobody_watches_and_starts_again():
+    sources = []
+
+    def source():
+        sources.append(Source([key(len(sources) + 1)]))
+        return sources[-1]
+
+    hub = Hub("s", source)
+    async with hub.subscribe() as a:
+        await take(a, 1)
+    async with hub.subscribe() as a:  # すぐに戻ってきたら、動かしたまま使う
+        assert [p.pts for p in await take(a, 1)] == [1]
+    assert len(sources) == 1
+    await asyncio.sleep(0.15)
+    assert sources[0].stopped
+    async with hub.subscribe() as a:
+        assert [p.pts for p in await take(a, 1)] == [2]
+    await hub.close()

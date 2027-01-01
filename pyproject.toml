@@ -1,0 +1,29 @@
+[project]
+name = "android-av-stream"
+version = "0.1.0"
+description = "Stream Android screen and audio as a single, capture-timestamped stream"
+requires-python = ">=3.13"
+dependencies = [
+    "av==19.2.0",
+    "fastapi",
+    "uvicorn",
+    "websockets",
+]
+
+[dependency-groups]
+dev = ["httpx", "pillow", "pytest", "pytest-asyncio", "pytest-xdist", "ruff"]
+
+[build-system]
+requires = ["uv_build"]
+build-backend = "uv_build"
+
+[tool.uv]
+# 配布版の av は GPL の部品（x264 / x265）を含む FFmpeg を同梱している。必ず LGPL の FFmpeg（Dockerfile）に合わせてビルドする
+no-binary-package = ["av"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

@@ -1,0 +1,200 @@
+"""外への口。仕様は README.md。
+
+ブラウザに直接見せない前提で作っている。映像とスクリーンショットの口には認証が無い。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+from collections.abc import Coroutine
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
+from .capture import Capture
+from .control import Control
+from .hub import Hub, StreamEnded
+from .scrcpy import DeviceNotFound, require_device, split_nals
+
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+NOT_FOUND, FORBIDDEN, BUSY, FAILED = 4004, 4403, 4009, 1011
+CAPTURE_TIMEOUT = 5.0
+AUTH_TIMEOUT = 5.0
+SLOT_WAIT = 5.0  # 直前の操作の接続の後始末を待つ時間。画面の再読み込みで BUSY にしない
+CONTROL_IDLE_TIMEOUT = float(os.environ.get("CONTROL_IDLE_TIMEOUT", "600"))  # 入力が無いまま端末を占有し続けない
+
+_hubs: dict[str, Hub] = {}
+_controlling: set[str] = set()
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    yield
+    await asyncio.gather(*(hub.close() for hub in _hubs.values()))
+
+
+app = FastAPI(title="android-av-stream", lifespan=_lifespan)
+
+
+async def _close(websocket: WebSocket, code: int, reason: str) -> None:
+    try:
+        await websocket.close(code=code, reason=reason.encode()[:120].decode(errors="ignore"))  # 理由は 123 バイトまで
+    except RuntimeError:  # 相手が先に閉じた
+        pass
+
+
+async def _check_device(websocket: WebSocket, serial: str) -> bool:
+    try:
+        await require_device(serial)
+        return True
+    except DeviceNotFound:
+        await _close(websocket, NOT_FOUND, f"Device {serial} not found")
+    except (OSError, RuntimeError) as e:
+        logger.error("could not check device %s: %s", serial, e)
+        await _close(websocket, FAILED, "adb is not available")
+    return False
+
+
+async def _first(*coroutines: Coroutine) -> None:
+    """どれか 1 つが終わったら残りも止める。その 1 つの例外は呼び出し元に出す。"""
+    tasks = [asyncio.create_task(c) for c in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@app.websocket("/api/ws/stream/{serial}")
+async def stream(websocket: WebSocket, serial: str) -> None:
+    await websocket.accept()
+    if not await _check_device(websocket, serial):
+        return
+
+    async def until_client_leaves() -> None:  # 画面が止まっていると送る物が無く、送信の失敗では切断に気づけない
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    async with _hubs.setdefault(serial, Hub(serial)).subscribe() as subscription:
+        async def send() -> None:
+            async for packet in subscription:
+                for nal in split_nals(packet.data):
+                    await websocket.send_bytes(nal)
+
+        try:
+            await _first(send(), until_client_leaves())
+        except StreamEnded as e:
+            await _close(websocket, FAILED, str(e))
+        except WebSocketDisconnect:
+            pass
+
+
+@app.websocket("/api/ws/capture/{serial}")
+async def capture(websocket: WebSocket, serial: str) -> None:
+    await websocket.accept()
+    if not await _check_device(websocket, serial):
+        return
+    async with _hubs.setdefault(serial, Hub(serial)).subscribe() as subscription:
+        session = Capture()
+        decoding = asyncio.create_task(session.run(subscription))
+        try:
+            while True:
+                await _answer_capture(websocket, serial, session)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            decoding.cancel()
+            await asyncio.gather(decoding, return_exceptions=True)
+
+
+async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -> None:
+    async def error(code: str, message: str) -> None:
+        await websocket.send_json({"type": "error", "code": code, "message": message})
+
+    try:
+        request = json.loads(await websocket.receive_text())
+    except (json.JSONDecodeError, KeyError):  # KeyError はバイナリのメッセージ
+        return await error("BAD_REQUEST", "invalid JSON")
+    if not isinstance(request, dict) or request.get("type") != "capture":
+        return await error("BAD_REQUEST", "Unknown message type")
+    if request.get("format", "jpeg") != "jpeg":
+        return await error("UNSUPPORTED_FORMAT", f"format {request['format']} is not supported")
+    if request.get("save"):
+        return await error("BAD_REQUEST", "save is not supported")
+    quality = request.get("quality", 80)
+    if not isinstance(quality, int) or not 1 <= quality <= 100:
+        return await error("BAD_REQUEST", "quality must be an integer in 1..100")
+    try:
+        jpeg, width, height = await session.jpeg(
+            quality, new=bool(request.get("wait_for_new_frame")), timeout=CAPTURE_TIMEOUT
+        )
+    except TimeoutError:
+        return await error("CAPTURE_TIMEOUT", "Timed out waiting for a decoded frame")
+    except StreamEnded as e:
+        return await error("CAPTURE_FAILED", str(e))
+    await websocket.send_json({
+        "type": "capture_result", "capture_id": str(uuid4()), "captured_at": datetime.now(UTC).isoformat(),
+        "serial": serial, "width": width, "height": height, "bytes": len(jpeg), "path": None,
+    })
+    await websocket.send_bytes(jpeg)
+
+
+async def _authenticate(websocket: WebSocket, expected: str) -> bool:
+    """トークンは最初のメッセージで受ける。URL に載せるとアクセスログに残る。"""
+    try:
+        first = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=AUTH_TIMEOUT))
+    except (TimeoutError, json.JSONDecodeError, KeyError, WebSocketDisconnect):
+        return False
+    token = first.get("token") if isinstance(first, dict) and first.get("type") == "auth" else None
+    return isinstance(token, str) and secrets.compare_digest(token.encode(), expected.encode())
+
+
+@app.websocket("/api/ws/control/{serial}")
+async def control(websocket: WebSocket, serial: str) -> None:
+    await websocket.accept()
+    expected = os.environ.get("CONTROL_TOKEN", "")
+    if not expected or not await _authenticate(websocket, expected):
+        return await _close(websocket, FORBIDDEN, "Forbidden")
+    if not await _check_device(websocket, serial):
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SLOT_WAIT
+    while serial in _controlling and loop.time() < deadline:
+        await asyncio.sleep(0.1)
+    if serial in _controlling:
+        return await _close(websocket, BUSY, "Device is already being controlled")
+    _controlling.add(serial)
+    client = Control(serial)
+    try:
+        await client.start()
+        await websocket.send_json({"type": "ready"})
+        while True:
+            try:
+                raw = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=CONTROL_IDLE_TIMEOUT))
+            except TimeoutError:
+                return await _close(websocket, 1000, "idle timeout")
+            except (json.JSONDecodeError, KeyError):
+                await websocket.send_json({"type": "error", "seq": None, "error": "invalid JSON"})
+                continue
+            await websocket.send_json(await client.handle(raw))
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.exception("control channel error for %s", serial)
+        await _close(websocket, FAILED, "control channel error")
+    finally:
+        try:
+            await client.stop()
+        finally:
+            _controlling.discard(serial)  # 古い scrcpy を止めてから次の操作を受け付ける

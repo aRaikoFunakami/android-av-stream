@@ -1,2 +1,71 @@
 # android-av-stream
-Stream Android screen and audio as a single, capture-timestamped RTSP stream
+
+Android 端末の画面を [scrcpy](https://github.com/Genymobile/scrcpy) の端末側プログラムで取り込み、圧縮し直さずに配信する小さなサービスです。中では、コマごとに端末が付けた撮影の時刻を保っています。その時刻を使った録画と、音の配信は開発中で、いまの口からは時刻を受け取れません。
+
+> **認証について**: 映像とスクリーンショットの口には認証がありません。閉じたネットワークの中だけで動かし、ブラウザには認可済みのサーバーから中継してください。ブラウザからの直接の接続（`Origin` の付いた接続）は断ります。
+
+## 動かす
+
+`adb` のサーバーと端末が要ります。
+
+```bash
+docker build -t android-av-stream .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e ADB_SERVER_SOCKET=tcp:host.docker.internal:5037 \
+  -e SCRCPY_CONNECT_HOST=host.docker.internal \
+  android-av-stream
+```
+
+adb のサーバーは、コンテナから届くように起動しておきます。Docker Desktop や Colima では、ふつうに起動した adb のサーバーに `host.docker.internal` で届きます。Linux では、`adb -a` での起動と、`docker run` への `--add-host host.docker.internal:host-gateway` の追加が要ります。
+
+> `adb -a` は、adb のサーバーをすべてのネットワークに開きます。認証が無いので、届く人は誰でも端末を操作できます。開くのは 5037 番だけではありません。映像と操作に使う `adb forward` のポートも開き、番号は毎回変わります。ファイアウォールでは、コンテナからはすべてのポートに届くようにし、ほかからは塞いでください。
+
+| 環境変数 | 既定 | 意味 |
+|---|---|---|
+| `ADB_SERVER_SOCKET` | — | adb サーバーの場所（adb の標準の変数） |
+| `SCRCPY_CONNECT_HOST` | `localhost` | adb サーバーが動いているホスト |
+| `CONTROL_TOKEN` | 空 | 操作の口の共有トークン。空なら操作の口は使えない |
+| `CONTROL_IDLE_TIMEOUT` | `600` | 操作の入力が無いまま接続を保つ秒数 |
+| `STREAM_IDLE_TIMEOUT_SEC` | `5` | 受け手がいなくなってから取り込みを止めるまでの秒数 |
+| `LOG_LEVEL` | `INFO` | ログの詳しさ |
+
+## 口
+
+`{serial}` は `adb devices` に出る名前です。
+
+### `WS /api/ws/stream/{serial}`
+
+H.264（Annex-B）を送ります。1 メッセージが 1 つの NAL です。途中から見始めた人には、最後のキーフレームから送ります。追いつけない受け手には、溜まった分を捨てて、最後のキーフレームから送り直します。
+
+### `WS /api/ws/capture/{serial}`
+
+`{"type": "capture", "quality": 80, "wait_for_new_frame": false}` を送ると、`capture_result`（`width`、`height`、`bytes`、`captured_at` など）と、JPEG のバイト列を順に返します。`captured_at` は、このサービスが絵を返した時刻です。
+
+- `quality` は 1〜100 です。
+- `wait_for_new_frame` が `true` なら、次の絵を最大 5 秒待ちます。画面が止まっていて来なければ、今の絵を返します。
+- 失敗は `{"type": "error", "code": ..., "message": ...}` で返します。`code` は `CAPTURE_TIMEOUT`（まだ絵が無い。やり直せる）、`BAD_REQUEST`、`UNSUPPORTED_FORMAT` です。
+
+### `WS /api/ws/control/{serial}`
+
+端末を操作します。接続したら 5 秒以内に `{"type": "auth", "token": "<CONTROL_TOKEN>"}` を送り、`{"type": "ready"}` を待ちます。メッセージの形は [control.py](src/android_av_stream/control.py) の先頭にあります。1 端末につき同時に 1 接続です。
+
+### 閉じるときのコード
+
+| コード | 意味 |
+|---|---|
+| `4004` | 端末が無いか、使える状態でない |
+| `4403` | 認証に失敗した |
+| `4009` | ほかの人が操作している |
+| `1011` | 映像や操作を続けられない。または、受け手が映像や画像を 10 秒間読まなかった。理由が付く |
+
+## 開発
+
+配布版の PyAV は GPL の部品を含むので使いません。テストは、製品と同じ LGPL の FFmpeg を使ってコンテナの中で動かします。
+
+```bash
+docker build --target test .
+```
+
+## ライセンス
+
+同梱する他者のソフトウェアは [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にまとめています。

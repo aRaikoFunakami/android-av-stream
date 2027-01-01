@@ -82,7 +82,7 @@ async def _first(*coroutines: Coroutine) -> None:
     finally:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait(tasks)  # gather だと、外からの取り消しの理由が消え、anyio が自分の取り消しだと分からなくなる
 
 
 @app.websocket("/api/ws/stream/{serial}")
@@ -122,7 +122,7 @@ async def capture(websocket: WebSocket, serial: str) -> None:
             pass
         finally:
             decoding.cancel()
-            await asyncio.gather(decoding, return_exceptions=True)
+            await asyncio.wait([decoding])
 
 
 async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -> None:
@@ -164,7 +164,7 @@ async def _authenticate(websocket: WebSocket, expected: str) -> bool:
     except (TimeoutError, json.JSONDecodeError, KeyError, WebSocketDisconnect):
         return False
     token = first.get("token") if isinstance(first, dict) and first.get("type") == "auth" else None
-    return isinstance(token, str) and secrets.compare_digest(token.encode(), expected.encode())
+    return isinstance(token, str) and secrets.compare_digest(token.encode(errors="replace"), expected.encode())
 
 
 @app.websocket("/api/ws/control/{serial}")
@@ -184,8 +184,8 @@ async def control(websocket: WebSocket, serial: str) -> None:
         return await _close(websocket, BUSY, "Device is already being controlled")
     _controlling.add(serial)
     client = Control(serial)
-    try:
-        await client.start()
+
+    async def serve() -> None:
         await websocket.send_json({"type": "ready"})
         while True:
             try:
@@ -196,6 +196,14 @@ async def control(websocket: WebSocket, serial: str) -> None:
                 await websocket.send_json({"type": "error", "seq": None, "error": "invalid JSON"})
                 continue
             await websocket.send_json(await client.handle(raw))
+
+    async def until_server_ends() -> None:  # 端末の再起動など。気づかないと、誰も入力しないまま端末を占有し続ける
+        await client.closed()
+        raise ConnectionError("scrcpy-server closed the control connection")
+
+    try:
+        await client.start()
+        await _first(serve(), until_server_ends())
     except WebSocketDisconnect:
         pass
     except Exception:

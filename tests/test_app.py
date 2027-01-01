@@ -1,5 +1,6 @@
 """外への口。偽の adb を通して、サービス全体を動かす。"""
 
+import asyncio
 import io
 import time
 
@@ -11,7 +12,9 @@ from starlette.websockets import WebSocketDisconnect
 
 from android_av_stream import app as app_module
 from android_av_stream import hub as hub_module
-from android_av_stream.scrcpy import split_nals
+from android_av_stream.capture import Capture
+from android_av_stream.hub import Subscription
+from android_av_stream.scrcpy import Packet, split_nals
 
 KEY = 1 << 62
 
@@ -106,6 +109,17 @@ def test_capture_returns_the_last_frame_with_true_colors(client, device):
     size, rgb = color(jpeg)
     assert size == (240, 320)
     assert all(abs(a - b) <= 6 for a, b in zip(rgb, (0, 0, 255))), rgb
+
+
+async def test_capture_never_shows_the_backlog(monkeypatch):
+    """見ている人がいる所に後からつないで、すぐ撮る。溜まっていた古い絵ではなく、今の絵を返す。"""
+    gop = [Packet(i, i % 12 == 0, d) for i, d in enumerate(packets("red") + packets("blue"))]
+    session = Capture()
+    decode = session._decode
+    monkeypatch.setattr(session, "_decode", lambda data: (time.sleep(0.01), decode(data))[1])
+    task = asyncio.create_task(session.run(Subscription(gop)))
+    assert (await session.jpeg(80, new=False, timeout=2))[1:] == (240, 320)
+    task.cancel()
 
 
 def test_capture_red_is_not_shifted(client, device):

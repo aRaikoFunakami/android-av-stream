@@ -64,6 +64,19 @@ async def test_cancelled_start_cleans_up(device):
     assert device.calls("--remove") and device.calls("pkill")
 
 
+async def test_cancelling_again_during_cleanup_leaves_nothing_behind(device):
+    device.set(runs=[(scrcpy_bytes([]), False)])
+    source = Scrcpy("emulator-5554", "video", [])
+    await source.start()
+    task = asyncio.create_task(source.stop())
+    for _ in range(3):
+        await asyncio.sleep(0.05)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert device.calls("pkill") and device.calls("--remove")
+
+
 async def test_missing_device_is_distinguished(device):
     await require_device("emulator-5554")
     device.set(state="gone")

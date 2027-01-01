@@ -9,8 +9,8 @@
   {"type": "text", "text": "..."}
 
 注意:
-- 映像が無いと、scrcpy は端末の「今の向きの」画面サイズと一致しない座標を黙って捨てる。そのため画面サイズを
-  `dumpsys window displays` の cur= から取り、ポインタの down / wheel のたびに取り直す（回転に追従する）
+- 映像なしの scrcpy は画面サイズを照合せず、送った座標をそのまま押す。回転の後に古いサイズで送ると別の場所を押すので、
+  押す前に `dumpsys window displays` の cur= を取り直す（実測 30〜100 ms）
 - scrcpy の INJECT_TEXT は ASCII 以外を入れられない。ASCII 以外は SET_CLIPBOARD(paste) で貼り付け、
   直後にクリップボードを空にする（秘密の値が端末のクリップボードに残らないようにする）
 - 入力した文字の内容はログに出さない
@@ -28,6 +28,8 @@ from .scrcpy import Scrcpy, adb
 logger = logging.getLogger(__name__)
 
 MAX_TEXT_LEN = 256
+SIZE_TIMEOUT = 2.0  # 画面サイズの取り直しを待つ上限。超えたら前のサイズで送る
+SIZE_MAX_AGE = 1.0  # wheel は続けて届くので、これより新しいサイズなら取り直さない
 SEND_TIMEOUT = 5.0  # 端末・adb が読まずに止まったとき、送信で永久に待たない(接続を閉じて端末の枠を空ける)
 
 # Android KeyEvent のキーコード
@@ -64,13 +66,17 @@ def parse_control_message(msg: object) -> dict:
             raise ControlError("dy must be an int in -10..10")
         return {"type": kind, "x": float(x), "y": float(y), "dy": dy}
     if kind == "key":
-        if msg.get("key") not in _KEYCODES:
+        if not isinstance(msg.get("key"), str) or msg["key"] not in _KEYCODES:
             raise ControlError(f"unsupported key: {msg.get('key')!r}")
         return {"type": kind, "key": msg["key"]}
     if kind == "text":
         text = msg.get("text")
         if not isinstance(text, str) or not text or len(text) > MAX_TEXT_LEN:
             raise ControlError(f"text must be a non-empty string up to {MAX_TEXT_LEN} chars")
+        try:
+            text.encode()
+        except UnicodeEncodeError:  # 絵文字の途中で切れた文字。from None は、ログに入力の内容を残さないため
+            raise ControlError("text is not valid Unicode") from None
         return {"type": kind, "text": text}
     raise ControlError(f"unknown type: {kind!r}")
 
@@ -127,14 +133,14 @@ class Control:
         self._lock = asyncio.Lock()
         self._clipboard_dirty = False  # 秘密を貼り付けた後、まだクリップボードを消せていない
         self._down: tuple[int, int] | None = None  # 押したまま(up を送っていない)の位置
-        self._refresh_task: asyncio.Task | None = None
-        self._pending: list[dict] = []  # 取り直し中に送った pointer / wheel(サイズが変わっていたら順に全部送り直す)
+        self._size_at = 0.0  # 画面サイズを取った時刻
 
     async def _adb(self, *args: str) -> str:
         return await adb(self.serial, *args)
 
     async def refresh_size(self) -> tuple[int, int]:
         self._size = parse_display_size(await self._adb("shell", "dumpsys", "window", "displays"))
+        self._size_at = asyncio.get_running_loop().time()
         return self._size
 
     async def start(self) -> None:
@@ -158,6 +164,10 @@ class Control:
             logger.warning("control server on %s closed the connection", self.serial)
             self._source.writer.close()
 
+    async def closed(self) -> None:
+        """端末側の scrcpy-server が終わるまで待つ。"""
+        await asyncio.wait([self._drain_task])
+
     async def _send(self, data: bytes) -> None:
         if not self._source.writer or self._source.writer.is_closing():
             raise RuntimeError("control channel is not started or was closed")
@@ -179,42 +189,17 @@ class Control:
             m = parse_control_message(raw)
         except ControlError as e:
             return {"type": "error", "seq": seq, "error": str(e)}
-        refreshing = bool(self._refresh_task and not self._refresh_task.done())
         async with self._lock:
+            # down と up は順に処理するので、ここで待っても押している時間は延びない
+            stale = asyncio.get_running_loop().time() - self._size_at > SIZE_MAX_AGE
+            if m.get("action") == "down" or (m["type"] == "wheel" and stale):
+                try:
+                    await asyncio.wait_for(self.refresh_size(), timeout=SIZE_TIMEOUT)
+                except (TimeoutError, RuntimeError):
+                    logger.warning("could not refresh display size on %s; using %s", self.serial, self._size)
             await self._inject(m)
-            if refreshing and m["type"] in ("pointer", "wheel"):
-                self._pending.append(m)
-        if (m["type"] == "wheel" or m.get("action") == "down") and not refreshing:
-            self._pending = [m]
-            # 回転に追従する(映像が無いので自分で取る)。adb(dumpsys)を待つと後続の move/up も遅れて
-            # タップが長押しになるので、裏で取り直す
-            self._refresh_task = asyncio.create_task(self._refresh_and_replay())
         logger.debug("control %s", m["type"])  # 内容(text)は出さない
         return {"type": "ack", "seq": seq, "ok": True}
-
-    async def _refresh_and_replay(self) -> None:
-        """画面サイズを取り直し、変わっていれば(古いサイズの操作は scrcpy が捨てたので)取り直し中の操作を送り直す."""
-        before = self._size
-        try:
-            await self.refresh_size()
-        except RuntimeError:
-            logger.warning("could not refresh display size on %s; using %s", self.serial, before)
-            return
-        if self._size == before:
-            return
-        try:
-            async with self._lock:
-                # 指を押したままなら、取り直しのきっかけ以降の pointer / wheel(古いサイズで捨てられた)を順に送り直し、
-                # 操作を新しいサイズで続ける。指を離し終えていたら送り直さない: そのタップ自体が回転させた
-                # (端末は受け付けた)場合に、回転後の画面へもう一度タップしてしまうため(取りこぼしは人がやり直せる)
-                if self._down is None:
-                    logger.info("display size changed on %s; not replaying a finished gesture", self.serial)
-                    return
-                downs = [i for i, e in enumerate(self._pending) if e.get("action") == "down"]
-                for e in self._pending[downs[-1] if downs else 0:]:  # 押している操作の down から(前の済んだタップは除く)
-                    await self._inject(e)
-        except (OSError, RuntimeError):
-            logger.warning("could not replay input after display size change on %s", self.serial)
 
     async def _inject(self, m: dict) -> None:
         w, h = self._size
@@ -248,10 +233,6 @@ class Control:
             logger.warning("could not clear device clipboard on %s", self.serial)
 
     async def stop(self) -> None:
-        if self._refresh_task:
-            self._refresh_task.cancel()
-            await asyncio.gather(self._refresh_task, return_exceptions=True)  # 中の adb を止め終えるまで待つ
-            self._refresh_task = None
         if self._down and self._source.writer:
             try:  # 押したまま切れた場合、端末に指が残らないように離す
                 await self._send(encode_touch("up", *self._down, *self._size))

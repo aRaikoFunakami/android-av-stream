@@ -166,6 +166,19 @@ class Scrcpy:
             return
 
     async def stop(self) -> None:
+        """取り消されても、片付けは最後まで行う（端末に scrcpy-server を、adb に forward を残さない）。"""
+        cleanup = asyncio.create_task(self._stop())
+        cancelled = None
+        while not cleanup.done():
+            try:
+                await asyncio.wait([cleanup])
+            except asyncio.CancelledError as e:
+                cancelled = e
+        if cancelled:
+            raise cancelled
+        cleanup.result()
+
+    async def _stop(self) -> None:
         if self.writer:
             self.writer.close()
             try:  # 送り残し（クリップボードの消去など）を出し切ってから、端末側を止める

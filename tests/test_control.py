@@ -54,7 +54,8 @@ def test_display_size_from_dumpsys():
         parse_display_size("no size here")
 
 
-@pytest.mark.parametrize("msg", [{"type": "text", "text": ""}, {"type": "key", "key": "F1"}, {"type": "pointer", "action": "down", "x": -0.1, "y": 0}])
+@pytest.mark.parametrize("msg", [{"type": "text", "text": ""}, {"type": "key", "key": "F1"}, {"type": "key", "key": ["Enter"]},
+                                 {"type": "text", "text": "\ud83d"}, {"type": "pointer", "action": "down", "x": -0.1, "y": 0}])
 def test_invalid_messages(msg):
     with pytest.raises(ControlError):
         parse_control_message(msg)
@@ -107,35 +108,21 @@ def _offline_client(dumpsys="Display: mDisplayId=0\n  cur=1000x2000\n"):
 async def test_pointer_down_rereads_display_size_and_scales():
     ctl, calls = _offline_client()
     assert (await ctl.handle({"type": "pointer", "action": "down", "x": 0.5, "y": 1.0, "seq": 3})) == {"type": "ack", "seq": 3, "ok": True}
-    # 先に今のサイズで送り(dumpsys を待たない)、裏で取り直してサイズが変わっていたので新しいサイズで送り直す
-    await ctl._refresh_task
-    assert ctl._source.writer.sent == [encode_touch("down", 50, 99, 100, 100), encode_touch("down", 500, 1999, 1000, 2000)]
+    # 映像なしの scrcpy は送った座標をそのまま押す。回転前のサイズで一度でも送ると、別の場所を押してしまう
+    assert ctl._source.writer.sent == [encode_touch("down", 500, 1999, 1000, 2000)]
     await ctl.handle({"type": "pointer", "action": "move", "x": 0.1, "y": 0.1})
     assert sum("dumpsys" in c for c in calls) == 1  # move では取り直さない
     await ctl.handle({"type": "pointer", "action": "down", "x": 0.5, "y": 0.5})
-    await ctl._refresh_task
-    assert ctl._source.writer.sent[-1] == encode_touch("down", 500, 1000, 1000, 2000)  # サイズが同じなら送り直さない
-    assert ctl._source.writer.sent[-2] == encode_touch("move", 100, 200, 1000, 2000)
+    assert ctl._source.writer.sent[1:] == [
+        encode_touch("move", 100, 200, 1000, 2000), encode_touch("down", 500, 1000, 1000, 2000)]
 
 
-async def test_finished_gesture_during_size_refresh_is_not_replayed():
-    ctl, _ = _offline_client()
-    gate = asyncio.Event()
-    adb = ctl._adb
-
-    async def slow_adb(*args):
-        await gate.wait()  # dumpsys が遅い間に up まで届く
-        return await adb(*args)
-
-    ctl._adb = slow_adb
-    await ctl.handle({"type": "pointer", "action": "down", "x": 0.5, "y": 0.5})
-    await ctl.handle({"type": "pointer", "action": "move", "x": 0.5, "y": 0.2})
-    await ctl.handle({"type": "pointer", "action": "up", "x": 0.5, "y": 0.1})  # dumpsys を待たずに送れる
-    assert len(ctl._source.writer.sent) == 3
-    gate.set()
-    await ctl._refresh_task
-    # 離し終えたジェスチャーは送り直さない(そのタップで回転した場合に二重タップになる)
-    assert len(ctl._source.writer.sent) == 3 and ctl._size == (1000, 2000)
+async def test_a_burst_of_wheel_does_not_reread_size_every_time():
+    ctl, calls = _offline_client()
+    for _ in range(5):
+        await ctl.handle({"type": "wheel", "x": 0.5, "y": 0.5, "dy": 1})
+    assert sum("dumpsys" in c for c in calls) == 1
+    assert ctl._source.writer.sent == [encode_scroll(500, 1000, 1000, 2000, -1.0)] * 5
 
 
 async def test_invalid_message_returns_error_without_sending():
@@ -162,7 +149,6 @@ async def test_stop_clears_clipboard_left_dirty():
 async def test_size_refresh_failure_keeps_last_size():
     ctl, _ = _offline_client(dumpsys="garbage")
     r = await ctl.handle({"type": "pointer", "action": "down", "x": 0.5, "y": 0.5})
-    await ctl._refresh_task
     assert r["ok"] and ctl._source.writer.sent == [encode_touch("down", 50, 50, 100, 100)]
 
 
@@ -192,25 +178,6 @@ async def test_stop_releases_held_touch_and_tolerates_dead_server():
     ctl._source._log_task = asyncio.create_task(asyncio.sleep(0))
     await ctl.stop()  # 終わったプロセスでも例外にしない
     assert writer.sent[-1] == encode_touch("up", 20, 30, 100, 100)
-
-
-async def test_only_the_held_gesture_is_replayed_after_size_change():
-    ctl, _ = _offline_client()
-    gate = asyncio.Event()
-    adb = ctl._adb
-
-    async def slow_adb(*args):
-        await gate.wait()
-        return await adb(*args)
-
-    ctl._adb = slow_adb
-    await ctl.handle({"type": "wheel", "x": 0.5, "y": 0.5, "dy": 1})  # これが取り直しのきっかけ
-    for a in ("down", "up", "down", "move"):  # 取り直し中のタップと、押したままのドラッグ
-        await ctl.handle({"type": "pointer", "action": a, "x": 0.1, "y": 0.1})
-    gate.set()
-    await ctl._refresh_task
-    # 押したままのドラッグだけを送り直す(済んだタップと wheel は二重にしない)
-    assert ctl._source.writer.sent[5:] == [encode_touch(a, 100, 200, 1000, 2000) for a in ("down", "move")]
 
 
 async def test_server_eof_makes_later_sends_fail():
@@ -248,6 +215,9 @@ class _FakeClient:
 
     async def handle(self, raw):
         return {"type": "ack", "seq": raw.get("seq"), "ok": True}
+
+    async def closed(self):
+        await asyncio.Event().wait()
 
     async def stop(self):
         self.stopped = True
@@ -344,3 +314,24 @@ def test_input_reaches_the_device_and_everything_is_cleaned_up(device, monkeypat
         encode_set_clipboard("秘密", paste=True), encode_set_clipboard("", paste=False),
         encode_touch("down", 500, 1000, 1000, 2000), encode_touch("up", 500, 1000, 1000, 2000)])
     assert device.calls("pkill") and device.calls("--remove")
+
+
+def test_a_dead_control_server_frees_the_device(device, monkeypatch):
+    """端末側が終わったのに気づかないと、誰も入力していない接続が端末を占有し続ける。"""
+    monkeypatch.setenv("CONTROL_TOKEN", "right")
+    device.set(control_dies=True)
+    with TestClient(app.app).websocket_connect(URL) as ws:
+        ws.send_json({"type": "auth", "token": "right"})
+        assert ws.receive_json() == {"type": "ready"}
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_text()
+    assert e.value.code == 1011 and not app._controlling
+
+
+def test_a_broken_token_is_forbidden(client, monkeypatch):
+    monkeypatch.setenv("CONTROL_TOKEN", "right")
+    with client.websocket_connect(URL) as ws:
+        ws.send_text('{"type": "auth", "token": "\\ud83d"}')
+        with pytest.raises(WebSocketDisconnect) as e:
+            ws.receive_text()
+    assert e.value.code == 4403

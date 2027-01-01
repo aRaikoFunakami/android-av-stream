@@ -48,14 +48,23 @@ class Capture:
 
     async def run(self, subscription: Subscription) -> None:
         """映像が終わるまで復号する。"""
+        latest, caught_up = None, False
         try:
             async for packet in subscription:
-                frame = None if packet is GAP else await asyncio.to_thread(self._decode, packet.data)
-                if frame is None and packet is not GAP:
-                    continue
+                if packet is GAP:
+                    latest, caught_up = None, False
+                else:
+                    frame = await asyncio.to_thread(self._decode, packet.data)
+                    if frame is None and caught_up:
+                        continue
+                    latest = frame or latest
+                    # つないだ時に溜まっていた分は古い絵。追いつくまで見せない
+                    caught_up = caught_up or not subscription.pending
+                    if latest is None or not caught_up:
+                        continue
                 async with self._changed:
-                    self._frame = frame
-                    self._count += frame is not None
+                    self._frame = latest
+                    self._count += latest is not None
                     self._changed.notify_all()
         except StreamEnded as e:
             async with self._changed:

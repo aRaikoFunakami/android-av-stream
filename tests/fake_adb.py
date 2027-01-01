@@ -39,6 +39,9 @@ elif args[0] == "shell" and "app_process" in args:
         if "control=true" in args:
             connection.sendall(b"\x00")
             with open(root / "control", "ab", buffering=0) as f:
+                if config.get("control_dies"):
+                    time.sleep(0.3)
+                    sys.exit()
                 while data := connection.recv(4096):
                     f.write(data)
         else:

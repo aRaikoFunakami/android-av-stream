@@ -32,23 +32,30 @@ class StreamEnded(ConnectionError):
 
 
 class Subscription:
-    """受け手 1 人分の待ち行列。追いつけないときは、次のキーフレームまで飛ばす。"""
+    """受け手 1 人分の待ち行列。追いつけないときは、最後のキーフレームから送り直す。"""
 
-    def __init__(self, backlog: list[Packet]) -> None:
-        self._queue = deque(backlog)
-        self._limit = len(backlog) + MAX_BACKLOG
-        self._wait_key = not backlog
+    def __init__(self, gop: list[Packet]) -> None:
         self._ready = asyncio.Event()
         self._error: str | None = None
+        self._restart(gop)
 
-    def put(self, packet: Packet) -> None:
+    def _restart(self, gop: list[Packet]) -> None:
+        self._queue = deque(gop)
+        self._limit = len(gop) + MAX_BACKLOG
+        self._wait_key = not gop
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._queue)
+
+    def put(self, packet: Packet, gop: list[Packet]) -> None:
+        """gop は、packet までを含む、最後のキーフレームからのコマ。"""
         if packet is GAP:
-            self._queue.clear()
-            self._wait_key = True
+            self._restart([])
         else:
-            if len(self._queue) >= self._limit:
-                self._queue.clear()
-                self._wait_key = True
+            if len(self._queue) >= self._limit:  # 捨てるだけだと、そこで画面が止まったときに最後の絵が届かない
+                self._restart(gop)
+                return
             if self._wait_key and not packet.key:
                 return
             self._wait_key = False
@@ -150,4 +157,4 @@ class Hub:
             self._gop.append(packet)
             self._gop_bytes += len(packet.data)
         for subscription in self._subscriptions:
-            subscription.put(packet)
+            subscription.put(packet, self._gop)

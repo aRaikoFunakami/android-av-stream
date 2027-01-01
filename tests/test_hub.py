@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from android_av_stream import hub as hub_module
-from android_av_stream.hub import GAP, MAX_BACKLOG, Hub, StreamEnded, Subscription
+from android_av_stream.hub import GAP, MAX_BACKLOG, Hub, StreamEnded
 from android_av_stream.scrcpy import Packet
 
 
@@ -72,17 +72,15 @@ async def test_late_joiner_starts_from_the_last_keyframe():
     await hub.close()
 
 
-def test_slow_reader_skips_to_the_next_keyframe():
-    """途中のコマだけを捨てて続けると、次のキーフレームまで絵が崩れる。"""
-    s = Subscription([])
-    s.put(delta(0))  # キーフレームより前は渡さない
-    s.put(key(1))
-    for i in range(MAX_BACKLOG + 5):
-        s.put(delta(2 + i))
-    assert not s._queue
-    s.put(key(999))
-    s.put(delta(1000))
-    assert [p.pts for p in s._queue] == [999, 1000]
+async def test_slow_reader_restarts_from_the_last_keyframe():
+    """途中のコマだけを捨てると絵が崩れ、全部捨てるとそこで画面が止まったときに最後の絵が届かない。"""
+    last = MAX_BACKLOG + 5
+    source = Source([delta(0), key(1)] + [delta(i) for i in range(2, last + 1)])
+    hub = Hub("s", lambda: source)
+    async with hub.subscribe() as slow, hub.subscribe() as fast:
+        await take(fast, last)
+        assert [p.pts for p in await take(slow, last)] == list(range(1, last + 1))
+    await hub.close()
 
 
 async def test_restarts_and_marks_the_gap():

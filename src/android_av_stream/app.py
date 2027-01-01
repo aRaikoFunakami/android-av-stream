@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 NOT_FOUND, FORBIDDEN, BUSY, FAILED = 4004, 4403, 4009, 1011
 CAPTURE_TIMEOUT = 5.0
 AUTH_TIMEOUT = 5.0
+SEND_TIMEOUT = 10.0  # 読まなくなった受け手を、いつまでも待たない。待つと端末の取り込みが止まらない
 SLOT_WAIT = 5.0  # 直前の操作の接続の後始末を待つ時間。画面の再読み込みで BUSY にしない
 CONTROL_IDLE_TIMEOUT = float(os.environ.get("CONTROL_IDLE_TIMEOUT", "600"))  # 入力が無いまま端末を占有し続けない
 
@@ -54,10 +55,18 @@ async def _accept(websocket: WebSocket) -> bool:
 
 
 async def _close(websocket: WebSocket, code: int, reason: str) -> None:
+    reason = reason.encode()[:120].decode(errors="ignore")  # 123 バイトまで
     try:
-        await websocket.close(code=code, reason=reason.encode()[:120].decode(errors="ignore"))  # 理由は 123 バイトまで
-    except RuntimeError:  # 相手が先に閉じた
+        await asyncio.wait_for(websocket.close(code=code, reason=reason), timeout=SEND_TIMEOUT)
+    except (RuntimeError, TimeoutError):  # 相手が先に閉じたか、読んでいない
         pass
+
+
+async def _send_bytes(websocket: WebSocket, data: bytes) -> None:
+    try:
+        await asyncio.wait_for(websocket.send_bytes(data), timeout=SEND_TIMEOUT)
+    except TimeoutError:
+        raise StreamEnded("receiver stopped reading") from None
 
 
 async def _check_device(websocket: WebSocket, serial: str) -> bool:
@@ -98,7 +107,7 @@ async def stream(websocket: WebSocket, serial: str) -> None:
         async def send() -> None:
             async for packet in subscription:
                 for nal in split_nals(packet.data):
-                    await websocket.send_bytes(nal)
+                    await _send_bytes(websocket, nal)
 
         try:
             await _first(send(), until_client_leaves())
@@ -154,7 +163,7 @@ async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -
         "type": "capture_result", "capture_id": str(uuid4()), "captured_at": datetime.now(UTC).isoformat(),
         "serial": serial, "width": width, "height": height, "bytes": len(jpeg), "path": None,
     })
-    await websocket.send_bytes(jpeg)
+    await _send_bytes(websocket, jpeg)
 
 
 async def _authenticate(websocket: WebSocket, expected: str) -> bool:

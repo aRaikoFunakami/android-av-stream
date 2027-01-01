@@ -156,8 +156,23 @@ def test_old_frame_is_not_returned_after_the_video_broke(client, device):
 def test_capture_recovers_after_scrcpy_restarts(client, device):
     device.set(runs=[(scrcpy_bytes(clip("red")), True), (scrcpy_bytes(clip("blue")), False)])
     with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
-        time.sleep(1.5)
-        assert shot(ws)[0]["width"] == 240
+        deadline = time.time() + 15
+        while (meta := shot(ws)[0]).get("width") != 240 and time.time() < deadline:
+            time.sleep(0.1)
+        assert meta.get("width") == 240
+
+
+def test_a_receiver_that_stops_reading_is_dropped(client, device, monkeypatch):
+    """待ち続けると、誰も見ていないのに端末の取り込みが止まらない。"""
+    async def stuck(self, data):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app_module.WebSocket, "send_bytes", stuck)
+    monkeypatch.setattr(app_module, "SEND_TIMEOUT", 0.1)
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws, pytest.raises(WebSocketDisconnect) as e:
+        ws.receive_bytes()
+    assert e.value.code == 1011 and not app_module._hubs["emulator-5554"]._subscriptions
 
 
 def test_capture_closes_when_video_cannot_continue(client, device, monkeypatch):

@@ -1,6 +1,6 @@
 # android-av-stream
 
-Android 端末の画面を [scrcpy](https://github.com/Genymobile/scrcpy) の端末側プログラムで取り込み、撮った時刻を保ったまま配信する小さなサービスです。映像を圧縮し直しません。音の配信は開発中です。
+Android 端末の画面を [scrcpy](https://github.com/Genymobile/scrcpy) の端末側プログラムで取り込み、圧縮し直さずに配信する小さなサービスです。中では、コマごとに端末が付けた撮影の時刻を保っています。その時刻を使った録画と、音の配信は開発中で、いまの口からは時刻を受け取れません。
 
 > **認証について**: 映像とスクリーンショットの口には認証がありません。閉じたネットワークの中だけで動かし、ブラウザには認可済みのサーバーから中継してください。ブラウザからの直接の接続（`Origin` の付いた接続）は断ります。
 
@@ -39,7 +39,7 @@ H.264（Annex-B）を送ります。1 メッセージが 1 つの NAL です。�
 
 ### `WS /api/ws/capture/{serial}`
 
-`{"type": "capture", "quality": 80, "wait_for_new_frame": false}` を送ると、`capture_result`（`width`、`height`、`bytes`、`captured_at` など）と、JPEG のバイト列を順に返します。
+`{"type": "capture", "quality": 80, "wait_for_new_frame": false}` を送ると、`capture_result`（`width`、`height`、`bytes`、`captured_at` など）と、JPEG のバイト列を順に返します。`captured_at` は、このサービスが絵を返した時刻です。
 
 - `quality` は 1〜100 です。
 - `wait_for_new_frame` が `true` なら、次の絵を最大 5 秒待ちます。画面が止まっていて来なければ、今の絵を返します。
@@ -56,7 +56,7 @@ H.264（Annex-B）を送ります。1 メッセージが 1 つの NAL です。�
 | `4004` | 端末が無いか、使える状態でない |
 | `4403` | 認証に失敗した |
 | `4009` | ほかの人が操作している |
-| `1011` | 映像や操作を続けられない。理由が付く |
+| `1011` | 映像や操作を続けられない。または、受け手が 10 秒間読まなかった。理由が付く |
 
 ## 開発
 

@@ -10,7 +10,7 @@ import av
 from av.codec.context import Flags
 from av.video.reformatter import ColorRange, Colorspace
 
-from .hub import GAP, StreamEnded, Subscription
+from .hub import GAP, Subscription
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,6 @@ class Capture:
     def __init__(self) -> None:
         self._frame: av.VideoFrame | None = None
         self._count = 0
-        self._error: str | None = None
         self._changed = asyncio.Condition()
         self._decoder = av.CodecContext.create("h264", "r")
         self._decoder.thread_type = "SLICE"  # FRAME は、並列の数だけ絵が遅れて出る
@@ -47,28 +46,23 @@ class Capture:
         return frames[-1] if frames else None
 
     async def run(self, subscription: Subscription) -> None:
-        """映像が終わるまで復号する。"""
+        """復号し続ける。映像を続けられなくなったら StreamEnded。"""
         latest, caught_up = None, False
-        try:
-            async for packet in subscription:
-                if packet is GAP:
-                    latest, caught_up = None, False
-                else:
-                    frame = await asyncio.to_thread(self._decode, packet.data)
-                    if frame is None and caught_up:
-                        continue
-                    latest = frame or latest
-                    # つないだ時に溜まっていた分は古い絵。追いつくまで見せない
-                    caught_up = caught_up or not subscription.pending
-                    if latest is None or not caught_up:
-                        continue
-                async with self._changed:
-                    self._frame = latest
-                    self._count += latest is not None
-                    self._changed.notify_all()
-        except StreamEnded as e:
+        async for packet in subscription:
+            if packet is GAP:
+                latest, caught_up = None, False
+            else:
+                frame = await asyncio.to_thread(self._decode, packet.data)
+                if frame is None and caught_up:
+                    continue
+                latest = frame or latest
+                # つないだ時に溜まっていた分は古い絵。追いつくまで見せない
+                caught_up = caught_up or not subscription.pending
+                if latest is None or not caught_up:
+                    continue
             async with self._changed:
-                self._frame, self._error = None, str(e)
+                self._frame = latest
+                self._count += latest is not None
                 self._changed.notify_all()
 
     async def jpeg(self, quality: int, *, new: bool, timeout: float) -> tuple[bytes, int, int]:
@@ -77,11 +71,9 @@ class Capture:
             seen = self._count if new and self._frame else -1
             try:
                 async with asyncio.timeout(timeout):
-                    await self._changed.wait_for(lambda: self._error or (self._frame and self._count > seen))
+                    await self._changed.wait_for(lambda: self._frame and self._count > seen)
             except TimeoutError:
                 if self._frame is None:
                     raise
-            if self._error:
-                raise StreamEnded(self._error)
             frame = self._frame
         return await asyncio.to_thread(encode_jpeg, frame, quality), frame.width, frame.height

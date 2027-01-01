@@ -16,7 +16,7 @@ import re
 import secrets
 import struct
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,20 @@ def split_nals(data: bytes) -> list[bytes]:
     return [b"\x00\x00\x00\x01" + data[s:e].rstrip(b"\x00") for s, e in zip(starts, ends)]
 
 
+async def _finish(coroutine: Coroutine) -> None:
+    """取り消されても最後まで行い、それから取り消しに従う。"""
+    task = asyncio.create_task(coroutine)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled:
+        raise cancelled
+    task.result()
+
+
 class Scrcpy:
     """端末で動く scrcpy-server 1 つと、そのソケット 1 本。
 
@@ -99,8 +113,7 @@ class Scrcpy:
     async def start(self) -> None:
         try:
             await adb(self.serial, "push", os.environ.get("SCRCPY_SERVER_JAR", "/app/scrcpy-server.jar"), self._jar)
-            # ポートは adb サーバーに選ばせる。adb サーバーは別のホストで動くので、こちらの空きポートは当てにならない
-            self._port = int(await adb(self.serial, "forward", "tcp:0", f"localabstract:scrcpy_{self.scid}"))
+            await _finish(self._forward())  # 途中でやめると、番号が分からないまま forward だけが残る
             self._process = await asyncio.create_subprocess_exec(
                 "adb", "-s", self.serial, "shell",
                 f"CLASSPATH={self._jar}", "app_process", "/", "com.genymobile.scrcpy.Server", VERSION,
@@ -115,6 +128,10 @@ class Scrcpy:
         except BaseException:  # 取り消されたときも、端末とホストに残さない
             await self.stop()
             raise
+
+    async def _forward(self) -> None:
+        # ポートは adb サーバーに選ばせる。adb サーバーは別のホストで動くので、こちらの空きポートは当てにならない
+        self._port = int(await adb(self.serial, "forward", "tcp:0", f"localabstract:scrcpy_{self.scid}"))
 
     @property
     def log(self) -> str:
@@ -167,16 +184,7 @@ class Scrcpy:
 
     async def stop(self) -> None:
         """取り消されても、片付けは最後まで行う（端末に scrcpy-server を、adb に forward を残さない）。"""
-        cleanup = asyncio.create_task(self._stop())
-        cancelled = None
-        while not cleanup.done():
-            try:
-                await asyncio.wait([cleanup])
-            except asyncio.CancelledError as e:
-                cancelled = e
-        if cancelled:
-            raise cancelled
-        cleanup.result()
+        await _finish(self._stop())
 
     async def _stop(self) -> None:
         if self.writer:

@@ -52,16 +52,17 @@ async def test_start_reports_why_the_server_exited_and_cleans_up(device):
     assert device.calls("--remove")
 
 
-async def test_cancelled_start_cleans_up(device):
+@pytest.mark.parametrize("during", ["forward tcp:0", "app_process"])
+async def test_cancelled_start_cleans_up(device, during):
     device.set(runs=[(scrcpy_bytes([]), False)])
     source = Scrcpy("emulator-5554", "video", [])
     task = asyncio.create_task(source.start())
-    while not device.calls("app_process"):
+    while not device.calls(during):
         await asyncio.sleep(0.01)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert device.calls("--remove") and device.calls("pkill")
+    assert device.calls("--remove")
 
 
 async def test_cancelling_again_during_cleanup_leaves_nothing_behind(device):

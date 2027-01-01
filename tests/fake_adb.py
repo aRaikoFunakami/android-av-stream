@@ -24,6 +24,7 @@ elif args[:2] == ["forward", "tcp:0"]:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     (root / args[2].rsplit("_", 1)[1]).write_text(str(port))
+    time.sleep(0.3)
     print(port)
 elif args[0] == "shell" and "dumpsys" in args:
     print("Display: mDisplayId=0\n  cur=1000x2000 app=1000x1900")

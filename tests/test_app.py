@@ -160,6 +160,15 @@ def test_capture_recovers_after_scrcpy_restarts(client, device):
         assert shot(ws)[0]["width"] == 240
 
 
+def test_capture_closes_when_video_cannot_continue(client, device, monkeypatch):
+    """開いたままにすると、端末が戻っても失敗し続け、ほかの受け手が離れても scrcpy が止まらない。"""
+    monkeypatch.setattr(hub_module, "MAX_ATTEMPTS", 1)
+    device.set(exits="Could not create encoder")
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws, pytest.raises(WebSocketDisconnect) as e:
+        ws.receive_text()
+    assert e.value.code == 1011 and not app_module._hubs["emulator-5554"]._subscriptions
+
+
 @pytest.mark.parametrize("bad", ["not json", "[]", '{"type": "x"}', '{"type": "capture", "save": true}'])
 def test_bad_capture_requests_are_answered(client, device, bad):
     device.set(runs=[(scrcpy_bytes(clip("red")), False)])

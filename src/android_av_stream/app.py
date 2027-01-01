@@ -114,15 +114,17 @@ async def capture(websocket: WebSocket, serial: str) -> None:
         return
     async with _hubs.setdefault(serial, Hub(serial)).subscribe() as subscription:
         session = Capture()
-        decoding = asyncio.create_task(session.run(subscription))
-        try:
+
+        async def answer() -> None:
             while True:
                 await _answer_capture(websocket, serial, session)
+
+        try:
+            await _first(answer(), session.run(subscription))
+        except StreamEnded as e:
+            await _close(websocket, FAILED, str(e))
         except WebSocketDisconnect:
             pass
-        finally:
-            decoding.cancel()
-            await asyncio.wait([decoding])
 
 
 async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -> None:
@@ -148,8 +150,6 @@ async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -
         )
     except TimeoutError:
         return await error("CAPTURE_TIMEOUT", "Timed out waiting for a decoded frame")
-    except StreamEnded as e:
-        return await error("CAPTURE_FAILED", str(e))
     await websocket.send_json({
         "type": "capture_result", "capture_id": str(uuid4()), "captured_at": datetime.now(UTC).isoformat(),
         "serial": serial, "width": width, "height": height, "bytes": len(jpeg), "path": None,

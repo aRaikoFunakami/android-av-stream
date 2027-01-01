@@ -16,7 +16,7 @@ docker run --rm -p 127.0.0.1:8000:8000 \
   android-av-stream
 ```
 
-adb のサーバーは、コンテナから届くように起動しておきます。Docker Desktop や Colima では、ふつうに起動した adb のサーバーに `host.docker.internal` で届きます。Linux では `adb -a` が要ります。
+adb のサーバーは、コンテナから届くように起動しておきます。Docker Desktop や Colima では、ふつうに起動した adb のサーバーに `host.docker.internal` で届きます。Linux では、`adb -a` での起動と、`docker run` への `--add-host host.docker.internal:host-gateway` の追加が要ります。
 
 > `adb -a` は、adb のサーバーをすべてのネットワークに開きます。認証が無いので、5037 番に届く人は誰でも端末を操作できます。ファイアウォールでコンテナからだけ届くようにしてください。
 
@@ -43,7 +43,7 @@ H.264（Annex-B）を送ります。1 メッセージが 1 つの NAL です。�
 
 - `quality` は 1〜100 です。
 - `wait_for_new_frame` が `true` なら、次の絵を最大 5 秒待ちます。画面が止まっていて来なければ、今の絵を返します。
-- 失敗は `{"type": "error", "code": ..., "message": ...}` で返します。`code` は `CAPTURE_TIMEOUT`（まだ絵が無い。やり直せる）、`CAPTURE_FAILED`、`BAD_REQUEST`、`UNSUPPORTED_FORMAT` です。
+- 失敗は `{"type": "error", "code": ..., "message": ...}` で返します。`code` は `CAPTURE_TIMEOUT`（まだ絵が無い。やり直せる）、`BAD_REQUEST`、`UNSUPPORTED_FORMAT` です。
 
 ### `WS /api/ws/control/{serial}`
 

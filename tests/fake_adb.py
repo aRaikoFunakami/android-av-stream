@@ -17,6 +17,8 @@ if config["state"] != "device":
     sys.exit(f"error: device '{sys.argv[2]}' not found")
 if args[0] == "get-state":
     print("device")
+elif args[0] == "get-serialno":
+    print("emulator-5554")
 elif args[:2] == ["forward", "tcp:0"]:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

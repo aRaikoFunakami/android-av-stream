@@ -44,6 +44,15 @@ async def _lifespan(_: FastAPI):
 app = FastAPI(title="android-av-stream", lifespan=_lifespan)
 
 
+async def _accept(websocket: WebSocket) -> bool:
+    """ブラウザからの接続を断る。利用者が開いた無関係のページから、手元のこのサービスにつながれるのを防ぐ。"""
+    if "origin" in websocket.headers:  # ブラウザは必ず付け、ページからは消せない
+        await websocket.close(code=FORBIDDEN)
+        return False
+    await websocket.accept()
+    return True
+
+
 async def _close(websocket: WebSocket, code: int, reason: str) -> None:
     try:
         await websocket.close(code=code, reason=reason.encode()[:120].decode(errors="ignore"))  # 理由は 123 バイトまで
@@ -78,8 +87,7 @@ async def _first(*coroutines: Coroutine) -> None:
 
 @app.websocket("/api/ws/stream/{serial}")
 async def stream(websocket: WebSocket, serial: str) -> None:
-    await websocket.accept()
-    if not await _check_device(websocket, serial):
+    if not await _accept(websocket) or not await _check_device(websocket, serial):
         return
 
     async def until_client_leaves() -> None:  # 画面が止まっていると送る物が無く、送信の失敗では切断に気づけない
@@ -102,8 +110,7 @@ async def stream(websocket: WebSocket, serial: str) -> None:
 
 @app.websocket("/api/ws/capture/{serial}")
 async def capture(websocket: WebSocket, serial: str) -> None:
-    await websocket.accept()
-    if not await _check_device(websocket, serial):
+    if not await _accept(websocket) or not await _check_device(websocket, serial):
         return
     async with _hubs.setdefault(serial, Hub(serial)).subscribe() as subscription:
         session = Capture()
@@ -162,7 +169,8 @@ async def _authenticate(websocket: WebSocket, expected: str) -> bool:
 
 @app.websocket("/api/ws/control/{serial}")
 async def control(websocket: WebSocket, serial: str) -> None:
-    await websocket.accept()
+    if not await _accept(websocket):
+        return
     expected = os.environ.get("CONTROL_TOKEN", "")
     if not expected or not await _authenticate(websocket, expected):
         return await _close(websocket, FORBIDDEN, "Forbidden")

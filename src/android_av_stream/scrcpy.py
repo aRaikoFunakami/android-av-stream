@@ -66,6 +66,9 @@ async def require_device(serial: str) -> None:
     state = (await adb(serial, "get-state")).strip()
     if state != "device":
         raise DeviceNotFound(f"device {serial} is {state}")
+    # adb は「model:…」やポートの省略でも端末を選べる。同じ端末が別の名前で二重に使われないよう、正式な名前だけを通す
+    if (await adb(serial, "get-serialno")).strip() != serial:
+        raise DeviceNotFound(f"{serial} is not a serial shown by adb devices")
 
 
 def split_nals(data: bytes) -> list[bytes]:

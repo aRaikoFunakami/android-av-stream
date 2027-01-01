@@ -64,6 +64,21 @@ def test_leaving_a_still_screen_stops_scrcpy(client, device, monkeypatch):
     assert device.calls("pkill")
 
 
+@pytest.mark.parametrize("kind", ["stream", "capture", "control"])
+def test_browsers_are_refused(client, kind):
+    """利用者が開いた無関係のページから、手元のサービスの画面を読めないようにする。"""
+    url = f"/api/ws/{kind}/emulator-5554"
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(url, headers={"Origin": "http://evil.example"}):
+        pass
+
+
+def test_only_the_exact_serial_is_accepted(client):
+    """adb が受け付ける別名を通すと、同じ端末を 2 人が同時に操作できてしまう。"""
+    with client.websocket_connect("/api/ws/stream/model:Pixel") as ws, pytest.raises(WebSocketDisconnect) as e:
+        ws.receive_bytes()
+    assert e.value.code == 4004
+
+
 @pytest.mark.parametrize("kind", ["stream", "capture"])
 def test_missing_device_is_4004(client, device, kind):
     device.set(state="gone")

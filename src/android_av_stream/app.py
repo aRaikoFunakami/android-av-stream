@@ -13,6 +13,7 @@ import secrets
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -184,6 +185,14 @@ async def _take_slot(slots: set[str], serial: str) -> bool:
     return True
 
 
+def _is_rtsp(url: object) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme == "rtsp" and bool(parts.hostname) and parts.port != 0
+    except (AttributeError, TypeError, ValueError):  # 例外の文には URL の一部（パスワード）が入りうるので、出さない
+        return False
+
+
 @app.websocket("/api/ws/publish/{serial}")
 async def publish(websocket: WebSocket, serial: str) -> None:
     """端末の画面と音を RTSP で送る。つないでいる間だけ送る。"""
@@ -196,7 +205,7 @@ async def publish(websocket: WebSocket, serial: str) -> None:
     except WebSocketDisconnect:
         return
     url, audio = (request.get("url"), request.get("audio", True)) if isinstance(request, dict) else (None, None)
-    if not isinstance(url, str) or not url.startswith("rtsp://") or not isinstance(audio, bool):
+    if not _is_rtsp(url) or not isinstance(audio, bool):
         return await _close(websocket, BAD_REQUEST, 'expected {"url": "rtsp://...", "audio": true}')
     if not await _check_device(websocket, serial):
         return

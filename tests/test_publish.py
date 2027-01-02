@@ -204,7 +204,17 @@ def test_password_in_the_url_is_never_shown(client, device, caplog):
     assert "hidden" not in json.dumps(status) and "hidden" not in caplog.text
 
 
-@pytest.mark.parametrize("request_", [{}, {"url": "http://x/"}, {"url": "rtsp://x/", "audio": "yes"}, []])
+@pytest.mark.parametrize("url", ["rtsp://user:hid/den@127.0.0.1:9/x", "rtsp://user:hid[den@127.0.0.1/x"])
+def test_password_in_a_malformed_url_is_never_shown(client, device, caplog, url):
+    caplog.set_level(logging.DEBUG)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": url})
+        closed = ws.receive()
+    assert closed["code"] == app_module.BAD_REQUEST
+    assert "hid" not in closed["reason"] and "hid" not in caplog.text
+
+
+@pytest.mark.parametrize("request_", [{}, {"url": 1}, {"url": "rtsp:///x"}, {"url": "http://x/"}, {"url": "rtsp://x/", "audio": "yes"}, []])
 def test_bad_requests_are_refused(client, request_):
     with client.websocket_connect(PUBLISH) as ws:
         ws.send_json(request_)

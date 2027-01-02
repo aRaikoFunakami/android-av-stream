@@ -19,6 +19,7 @@ import av
 
 from .hub import GAP, Hub
 from .scrcpy import Packet, Scrcpy
+from .wire import Wire
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,10 @@ REFRESH = 1.5  # 映像の更新を頼んでから、それに応えた絵が届
 REPEAT = 1.0
 # 送り直す絵に付ける時刻を、今よりこれだけ前にする。今にすると、撮影から届くまでの間の絵が、送り直した絵より前になる
 REPEAT_BEHIND_US = 500_000
+STEP_US = 100  # 続けて送る絵の、時刻の最小の差。RTP の目盛り（約 11）より粗くする。同じ時刻になると FFmpeg が断る
+# 届いた映像の時刻が、送った時刻よりこれだけ前なら、端末の時計が戻ったか止まっていた（再起動、眠り）とみなし、送り直す
+CLOCK_BACK_US = 1_000_000
+UNANSWERED = 10.0  # 更新を頼んでから、これだけ映像が来なければ、scrcpy の映像だけが止まっている
 IO_TIMEOUT = 5.0
 _US = Fraction(1, 1_000_000)
 
@@ -88,6 +93,7 @@ class Publisher:
         self._hub, self._url, self._notify = hub, url, notify
         self._audio_source = audio_source or (lambda: Scrcpy(hub.serial, "audio", AUDIO_OPTIONS))
         self._output: _Output | None = None
+        self._wire: Wire | None = None
         self._lock = asyncio.Lock()  # 送る順番と、配信の入れ替え
         self._lost = asyncio.Event()
         self._audio_known = asyncio.Event()
@@ -113,8 +119,16 @@ class Publisher:
                 for task in tasks:
                     task.cancel()
                 await asyncio.wait(tasks)
-                if self._output:
-                    await _in_thread(self._output.close)
+                await self._close()
+
+    async def _close(self) -> None:
+        output, self._output = self._output, None
+        try:
+            if output:
+                await _in_thread(output.close)
+        finally:
+            if self._wire:
+                await self._wire.stop()
 
     async def _tell(self, **changes) -> None:
         self._status.update(changes)
@@ -128,6 +142,11 @@ class Publisher:
                 continue
             self._video_at = time.monotonic()
             async with self._lock:
+                if packet.pts < self._last - CLOCK_BACK_US:
+                    logger.warning("the clock of %s went back by %.1fs", self._hub.serial, (self._last - packet.pts) / 1e6)
+                    self._newest = self._last = -1
+                    self._hub.clock.restart(packet.pts, time.monotonic())
+                    await self._drop()
                 if packet.pts <= self._newest:  # 配信を始めたときに、もう送った
                     continue
                 if self._output:
@@ -139,7 +158,7 @@ class Publisher:
         ready = []
         for audio, packet in packets:
             if not audio:
-                self._last = max(packet.pts, self._last + 1)
+                self._last = max(packet.pts, self._last + STEP_US)
                 packet = Packet(self._last, packet.key, packet.data)
                 self._sent_at = time.monotonic()
             ready.append((audio, packet))
@@ -150,9 +169,8 @@ class Publisher:
             await self._drop()
 
     async def _drop(self) -> None:
-        output, self._output = self._output, None
         self._lost.set()
-        await _in_thread(output.close)
+        await self._close()
 
     async def _keep_output(self) -> None:
         if self._status["audio"] != "off":
@@ -169,8 +187,10 @@ class Publisher:
             self._lost.clear()
             try:
                 epoch = round(time.time() * 1e6) - self._hub.clock.now(time.monotonic())
-                output = await _in_thread(_Output, self._url, gop[0].data, self._status["audio"] == "on", epoch)
+                self._wire = Wire(self._url)
+                output = await _in_thread(_Output, await self._wire.start(), gop[0].data, self._status["audio"] == "on", epoch)
             except (av.FFmpegError, OSError) as e:
+                await self._close()
                 await self._tell(state="connecting", reason=f"could not connect to the RTSP server ({type(e).__name__})")
                 await asyncio.sleep(RETRY_DELAY)
                 continue
@@ -189,24 +209,27 @@ class Publisher:
         """今の画面を、今の時刻で送る。最後のキーフレームからの分を、1 つの時刻に詰める。_lock を持って呼ぶ。"""
         gop = self._hub.gop
         self._newest = gop[-1].pts
-        at = max(self._hub.clock.now(time.monotonic()) - REPEAT_BEHIND_US, self._last + 1)
-        step = 100  # マイクロ秒。RTP の目盛り（約 11）より粗くする
-        await self._send([(False, Packet(at + i * step, p.key, p.data)) for i, p in enumerate(gop)])
+        at = max(self._hub.clock.now(time.monotonic()) - REPEAT_BEHIND_US, self._last + STEP_US)
+        await self._send([(False, Packet(at + i * STEP_US, p.key, p.data)) for i, p in enumerate(gop)])
 
     async def _repeat_still(self) -> None:
-        """画面が止まったら、映像の更新を 1 回だけ頼み、届いた絵を送り直し続ける。更新しないと、止まる前の絵から送ることになる。"""
-        asked = -REFRESH
-        asked_still = False
+        """画面が止まったら映像の更新を頼み、届いた絵を送り直し続ける。更新しないと、止まる前の絵から送ることになる。"""
+        asked = float("-inf")
+        asks = 0  # 止まってから頼んだ回数
         while True:
             await asyncio.sleep(0.1)
             now = time.monotonic()
-            if asked_still and self._video_at > asked + REFRESH:
-                asked_still = False  # また動いた
+            if self._video_at > asked + REFRESH:
+                asks = 0  # また動いた
             if now - self._video_at < STILL or not self._hub.gop:  # 映像が届き始める前に頼んでも、更新されない
                 continue
-            if not asked_still:
-                asked, asked_still = now, True
+            # 頼んだ直後に動いていたら、動く前の絵が残っている。絵が 1 枚になるまで頼み直す（1 枚にならない端末もありうるので 3 回まで）
+            if asks == 0 or (asks < 3 and now > asked + REFRESH and len(self._hub.gop) > 1):
+                asked, asks = now, asks + 1
                 await self._hub.refresh()
+            elif self._video_at < asked < now - UNANSWERED:
+                self._hub.swap_source()
+                continue
             if now - self._sent_at >= REPEAT:
                 async with self._lock:
                     if self._output and self._hub.gop:

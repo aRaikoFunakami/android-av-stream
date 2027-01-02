@@ -1,5 +1,6 @@
 """画面と音を RTSP で送る口。本物の中継（MediaMTX）に送り、受けたものの時刻を、偽の端末が付けた時刻と照らす。"""
 
+import asyncio
 import itertools
 import json
 import logging
@@ -219,3 +220,130 @@ def test_second_publisher_is_refused(client, device, relay, monkeypatch):
         with client.websocket_connect(PUBLISH) as second:
             second.send_json({"url": relay.url})
             assert second.receive()["code"] == app_module.BUSY
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    """FFmpeg に渡したもの。配信 1 回ごとの並び"""
+    outputs, init, send = [], publish_module._Output.__init__, publish_module._Output.send
+    monkeypatch.setattr(publish_module._Output, "__init__", lambda self, *a: (init(self, *a), outputs.append([]))[0])
+    monkeypatch.setattr(publish_module._Output, "send", lambda self, items: (outputs[-1].append(items), send(self, items))[1])
+    return outputs
+
+
+def push(client, at, frames, key=True):
+    """端末から映像が届いたことにする"""
+    hub = app_module._hubs["emulator-5554"]
+
+    def put():
+        hub.clock.seen(at, time.monotonic())
+        hub._publish(hub_module.Packet(at, key, frames))
+    client.portal.call(put)
+
+
+def device_us():
+    return time.monotonic_ns() // 1000
+
+
+def test_media_passes_the_relay_from_the_start(client, device, relay):
+    """中継は、時刻の通知が来るまでの分を捨てる。始めてすぐの分も捨てられない。音はステレオと伝わる。"""
+    phone(device, moving=600, audio_rate=True)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url})
+        until(ws, state="publishing")
+        begin = time.monotonic()
+        with av.open(relay.url, options={"rtsp_transport": "tcp", "analyzeduration": "1000000"}, timeout=8) as container:
+            left = {"video", "audio"}
+            for p in container.demux():
+                left.discard(p.stream.type)
+                if not left:
+                    break
+        assert time.monotonic() - begin < 3
+        with socket.create_connection(("127.0.0.1", relay.port)) as s:
+            s.sendall(f"DESCRIBE {relay.url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n".encode())
+            time.sleep(0.3)
+            assert b"sprop-stereo=1" in s.recv(65536)
+
+
+def test_leaving_stops_everything_even_if_large_pictures_fill_the_connection(client, device, relay, monkeypatch):
+    monkeypatch.setattr(hub_module, "IDLE_TIMEOUT", 0.05)
+    phone(device, moving=900, audio=None)
+    filler = b"\x00\x00\x00\x01\x06\x05" + b"\x55" * 60_000
+    (device.root / "frames").write_text(json.dumps([(p + filler).hex() for p in packets("red")]))
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        relay.process.send_signal(signal.SIGSTOP)
+        time.sleep(4)
+        ws.close()  # with を抜けると TestClient が処理を取り消すので、その前に、切っただけで終わるかを見る
+        deadline = time.monotonic() + 12
+        while app_module._publishing and time.monotonic() < deadline:
+            time.sleep(0.1)
+        stuck = bool(app_module._publishing)
+        relay.stop()  # 止まったままだと、失敗したときにテストが終わらない
+    assert not stuck
+
+
+def test_a_device_restart_between_runs_does_not_shift_the_time(client, device, relay, sent):
+    phone(device, moving=600, audio_rate=True, uptime_us=100 * 3600 * 10**6)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url})
+        until(ws, state="publishing")
+    client.portal.call(app_module._hubs["emulator-5554"]._task.cancel)
+    time.sleep(0.5)
+    sent.clear()
+    phone(device, moving=600, audio_rate=True, uptime_us=0)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url})
+        until(ws, state="publishing")
+        time.sleep(3)
+        assert len(sent) == 1
+        assert all(abs(p.pts - device_us()) < 10e6 for items in sent[0] for _, p in items)
+
+
+def test_a_clock_that_went_back_reconnects_only_once(client, device, relay, sent):
+    """端末が眠っている間は、端末の時計だけが止まる。"""
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        time.sleep(2)
+        sent.clear()
+        picture, late = packets("blue")[0], 5_000_000
+        for _ in range(90):
+            push(client, device_us() - late, picture)
+            time.sleep(1 / 30)
+        assert len(sent) == 1
+        assert len(sent[0]) > 40 and abs(sent[0][-1][0][1].pts - (device_us() - late)) < 1e6
+
+
+def test_movement_right_after_a_refresh_is_not_replayed(client, device, relay, sent):
+    """更新を頼んだ直後の動きを、更新への応えと取り違えない。取り違えると、送り直すたびに動く前の絵に戻る。"""
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        while not (device.root / "refreshes").exists():
+            time.sleep(0.02)
+        time.sleep(0.5)
+        red, blue = packets("red"), packets("blue")
+        for i in range(8):
+            push(client, device_us(), (red if i < 4 else blue)[min(i, 1)], key=i == 0)
+            time.sleep(1 / 30)
+        time.sleep(3)
+        sent[-1].clear()
+        time.sleep(1.5)
+    assert [len(items) for items in sent[-1]] and {len(items) for items in sent[-1]} == {1}
+
+
+def test_video_that_does_not_answer_a_refresh_is_restarted(client, device, relay, monkeypatch):
+    """映像だけが止まった scrcpy の、古い絵を送り続けない。"""
+    monkeypatch.setattr(publish_module, "UNANSWERED", 1.0, raising=False)
+    monkeypatch.setattr(hub_module.Scrcpy, "refresh", lambda self: asyncio.sleep(0))
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        before = len(device.calls("app_process"))
+        time.sleep(4)
+        assert len(device.calls("app_process")) > before

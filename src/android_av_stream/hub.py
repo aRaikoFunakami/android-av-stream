@@ -47,6 +47,11 @@ class Clock:
         self._least = [float("inf")] * 2  # 1 つ前の窓と、今の窓の最小
         self._turned = 0.0
 
+    def restart(self, pts: int, now: float) -> None:
+        """端末の時計が戻ったとき。前の差を忘れる"""
+        self._least, self._turned = [float("inf")] * 2, now
+        self.seen(pts, now)
+
     def seen(self, pts: int, now: float) -> None:
         if now - self._turned > self.WINDOW:
             self._least, self._turned = [self._least[1], float("inf")], now
@@ -187,6 +192,11 @@ class Hub:
         finally:
             arrived.cancel()
 
+    def swap_source(self) -> None:
+        """更新を頼んでも映像が来ない。scrcpy の映像だけが止まっているので、入れ替える。"""
+        logger.warning("%s did not answer a refresh. restarting scrcpy-server", self.serial)
+        self._request_swap()
+
     def _request_swap(self) -> None:
         self._gop, self._gop_bytes = [], 0  # 入れ替えが終わる前につないだ人に、古い絵を渡さない
         self._fresh.clear()
@@ -196,6 +206,7 @@ class Hub:
         try:
             await source.start()
             self._current = source
+            self.clock = Clock()  # 前の映像の後に、端末が再起動していることがある
             logger.info("video started on %s", self.serial)
             async for packet in source.packets():
                 self._failures = 0

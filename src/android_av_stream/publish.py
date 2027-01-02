@@ -33,7 +33,7 @@ REFRESH = 1.5  # 映像の更新を頼んでから、それに応えた絵が届
 REPEAT = 1.0
 # 送り直す絵に付ける時刻を、今よりこれだけ前にする。今にすると、撮影から届くまでの間の絵が、送り直した絵より前になる
 REPEAT_BEHIND_US = 500_000
-STEP_US = 100  # 続けて送る絵の、時刻の最小の差。RTP の目盛り（約 11）より粗くする。同じ時刻になると FFmpeg が断る
+STEP_US = 100  # 続けて送る絵や音の、時刻の最小の差。RTP の目盛り（約 11 と 21）より粗くする。同じ時刻になると FFmpeg が断る
 # 送った映像の時刻が、端末の今の時刻よりこれだけ先なら、端末の時計が止まっていた（眠り）とみなし、つなぎ直す。
 # 届いた絵の 1 枚ずつの時刻では見ない。通信がつまって遅れて届いた絵と、見分けられない
 CLOCK_BACK_US = 1_000_000
@@ -102,6 +102,7 @@ class Publisher:
         self._told: dict | None = None
         self._newest = -1  # 送った中で最後の、端末から届いた映像の時刻
         self._last = -1  # 今の配信で最後に送った映像の時刻（送り直しを含む）
+        self._last_audio = -1
         self._picture: list[Packet] = []
         self._video_at = self._sent_at = time.monotonic()
 
@@ -158,10 +159,12 @@ class Publisher:
         """_lock を持って呼ぶ。失敗したら配信を終え、_keep_output につなぎ直させる。"""
         ready = []
         for audio, packet in packets:
-            if not audio:
-                self._last = max(packet.pts, self._last + STEP_US)
-                packet = Packet(self._last, packet.key, packet.data)
+            if audio:
+                at = self._last_audio = max(packet.pts, self._last_audio + STEP_US)
+            else:
+                at = self._last = max(packet.pts, self._last + STEP_US)
                 self._sent_at = time.monotonic()
+            packet = Packet(at, packet.key, packet.data)
             ready.append((audio, packet))
         try:
             await _in_thread(self._output.send, ready)
@@ -196,7 +199,7 @@ class Publisher:
                 await asyncio.sleep(RETRY_DELAY)
                 continue
             async with self._lock:
-                self._output, self._last = output, -1
+                self._output, self._last, self._last_audio = output, -1, -1
                 await self._send_picture()
             if self._output:
                 logger.info("publishing %s (audio=%s)", self._hub.serial, output.has_audio)

@@ -400,6 +400,15 @@ def test_late_video_is_not_taken_for_a_clock_that_went_back(client, device, rela
         assert abs(sent[-1][-1][0][1].pts - device_us()) < 1e6
 
 
+def test_audio_stamped_almost_at_once_does_not_reconnect(client, device, relay, sent):
+    phone(device, moving=600, audio_rate=True, audio_bunched=True)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url})
+        until(ws, state="publishing", audio="on")
+        time.sleep(3)
+        assert len(sent) == 1
+
+
 def test_video_later_than_audio_does_not_reconnect(client, device, relay, sent):
     """映像だけが遅れ続けても、つなぎ直しを繰り返さない。"""
     phone(device, moving=20, audio_rate=True)

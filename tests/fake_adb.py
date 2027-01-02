@@ -58,6 +58,8 @@ elif args[0] == "shell" and "app_process" in args:
                 if config.get("audio_rate"):  # 実際の速さで送り続ける。時刻は手元の時計
                     for _ in range(3000):
                         at = now_us()
+                        if config.get("audio_bunched"):  # Android 標準の圧縮器は、処理がかたまると、ほぼ同じ時刻の音を続けて出す
+                            at = at // 60_000 * 60_000 + at // 20_000 % 3 * 5
                         send_packet(connection, 1 << 62 | at, b"\xfc" + b"%016x" % at)
                         time.sleep(0.02)
             time.sleep(60)

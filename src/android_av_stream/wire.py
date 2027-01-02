@@ -25,6 +25,7 @@ class Wire:
 
     def __init__(self, url: str) -> None:
         self._url = urlsplit(url)
+        self._server: asyncio.Server | None = None
         self._task: asyncio.Task | None = None
 
     async def start(self) -> str:
@@ -34,7 +35,8 @@ class Wire:
         return urlunsplit(self._url._replace(netloc=f"{user}{at}127.0.0.1:{port}"))
 
     async def stop(self) -> None:
-        self._server.close()
+        if self._server:
+            self._server.close()
         if self._task:
             self._task.cancel()
             await asyncio.wait([self._task])

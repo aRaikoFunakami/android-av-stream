@@ -204,6 +204,42 @@ def test_password_in_the_url_is_never_shown(client, device, caplog):
     assert "hidden" not in json.dumps(status) and "hidden" not in caplog.text
 
 
+def test_the_last_picture_is_sent_while_a_restarted_scrcpy_shows_nothing(client, device, relay, sent, monkeypatch):
+    """画面が消えた端末は、scrcpy を起動し直しても絵を出さない。送るのをやめると、中継から配信が消える。"""
+    monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 1.0)
+    monkeypatch.setattr(hub_module.Scrcpy, "refresh", lambda self: asyncio.sleep(0))
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        before = len(device.calls("app_process"))
+        device.set(runs=[(b"\x00h264" + bytes(8), False)] * 3, live=0)
+        while len(device.calls("app_process")) == before:
+            time.sleep(0.1)
+        time.sleep(2)
+        sent[-1].clear()
+        time.sleep(3)
+        assert 2 <= len(sent[-1]) <= 4
+        assert len(device.calls("app_process")) == before + 1
+        assert abs(sent[-1][-1][0][1].pts - device_us()) < 1.5e6
+
+
+def test_a_failure_to_open_the_local_socket_is_retried(client, device, relay, monkeypatch):
+    phone(device, moving=900, audio=None)
+    real, tries = asyncio.start_server, []
+
+    async def fails_once(*args, **kwargs):
+        tries.append(1)
+        if len(tries) == 1:
+            raise OSError("Too many open files")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", fails_once)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+
+
 @pytest.mark.parametrize("url", ["rtsp://user:hid/den@127.0.0.1:9/x", "rtsp://user:hid[den@127.0.0.1/x"])
 def test_password_in_a_malformed_url_is_never_shown(client, device, caplog, url):
     caplog.set_level(logging.DEBUG)
@@ -311,8 +347,9 @@ def test_a_device_restart_between_runs_does_not_shift_the_time(client, device, r
         assert all(abs(p.pts - device_us()) < 10e6 for items in sent[0] for _, p in items)
 
 
-def test_a_clock_that_went_back_reconnects_only_once(client, device, relay, sent):
+def test_a_clock_that_went_back_reconnects_only_once(client, device, relay, sent, monkeypatch):
     """端末が眠っている間は、端末の時計だけが止まる。"""
+    monkeypatch.setattr(hub_module.Clock, "WINDOW", 0.5)
     phone(device, moving=20, audio=None)
     with client.websocket_connect(PUBLISH) as ws:
         ws.send_json({"url": relay.url, "audio": False})
@@ -325,6 +362,38 @@ def test_a_clock_that_went_back_reconnects_only_once(client, device, relay, sent
             time.sleep(1 / 30)
         assert len(sent) == 1
         assert len(sent[0]) > 40 and abs(sent[0][-1][0][1].pts - (device_us() - late)) < 1e6
+
+
+def test_late_video_is_not_taken_for_a_clock_that_went_back(client, device, relay, sent):
+    """端末との通信がつまり、たまった絵がまとめて届いても、配信を切らない。"""
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        time.sleep(2)
+        connections, picture, began = len(sent), packets("blue")[0], device_us()
+        time.sleep(3)
+        for i in range(90):
+            push(client, began + i * 33_333, picture)
+        for _ in range(120):
+            push(client, device_us(), picture)
+            time.sleep(1 / 30)
+        assert len(sent) == connections
+        assert abs(sent[-1][-1][0][1].pts - device_us()) < 1e6
+
+
+def test_video_later_than_audio_does_not_reconnect(client, device, relay, sent):
+    """映像だけが遅れ続けても、つなぎ直しを繰り返さない。"""
+    phone(device, moving=20, audio_rate=True)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url})
+        until(ws, state="publishing", audio="on")
+        time.sleep(2)
+        connections = len(sent)
+        for _ in range(8):
+            push(client, device_us() - 4_000_000, packets("blue")[0])
+            time.sleep(1)  # 間があくので、送り直しがはさまる
+        assert len(sent) == connections
 
 
 def test_movement_right_after_a_refresh_is_not_replayed(client, device, relay, sent):
@@ -348,7 +417,7 @@ def test_movement_right_after_a_refresh_is_not_replayed(client, device, relay, s
 
 def test_video_that_does_not_answer_a_refresh_is_restarted(client, device, relay, monkeypatch):
     """映像だけが止まった scrcpy の、古い絵を送り続けない。"""
-    monkeypatch.setattr(publish_module, "UNANSWERED", 1.0, raising=False)
+    monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 1.0)
     monkeypatch.setattr(hub_module.Scrcpy, "refresh", lambda self: asyncio.sleep(0))
     phone(device, moving=20, audio=None)
     with client.websocket_connect(PUBLISH) as ws:

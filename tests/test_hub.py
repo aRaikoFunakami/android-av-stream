@@ -130,3 +130,108 @@ async def test_stops_when_nobody_watches_and_starts_again():
     async with hub.subscribe() as a:
         assert [p.pts for p in await take(a, 1)] == [2]
     await hub.close()
+
+
+def numbered():
+    sources = []
+
+    def source():
+        sources.append(Source([key(len(sources) + 1)]))
+        return sources[-1]
+
+    return sources, source
+
+
+async def test_stalled_stream_is_replaced_when_someone_joins(monkeypatch):
+    """scrcpy が動いたまま映像だけ来なくなったら、次につないだ人をきっかけに入れ替える。先にいた人は切らない。"""
+    monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 0.05)
+    sources, source = numbered()
+    hub = Hub("s", source)
+    async with hub.subscribe() as a:
+        assert await take(a, 1) == [key(1)]
+        await asyncio.sleep(0.1)
+        async with hub.subscribe() as b:
+            assert await take(b, 2) == [GAP, key(2)]  # 止まる前の絵は渡さない
+            assert await take(a, 2) == [GAP, key(2)]
+    await hub.close()
+    assert len(sources) == 2 and all(s.stopped for s in sources)
+
+
+async def test_short_pause_does_not_replace_the_stream():
+    sources, source = numbered()
+    hub = Hub("s", source)
+    async with hub.subscribe() as a:
+        await take(a, 1)
+        await asyncio.sleep(0.1)
+        async with hub.subscribe() as b:
+            assert await take(b, 1) == [key(1)]
+        assert not hub.restart_if_stalled()
+    await hub.close()
+    assert len(sources) == 1
+
+
+async def test_restart_keeps_receivers_and_is_not_counted_as_a_failure():
+    sources, source = numbered()
+    hub = Hub("s", source)
+    async with hub.subscribe() as a:
+        await take(a, 1)
+        for n in range(2, hub_module.MAX_ATTEMPTS + 3):
+            assert await hub.restart(timeout=2)
+            assert await take(a, 2) == [GAP, key(n)]
+            assert sources[n - 2].stopped and not sources[n - 1].stopped  # 古い方を止めてから、1 本だけ動かす
+    await hub.close()
+
+
+async def test_restart_reports_that_no_video_came():
+    made = iter([Source([key(1)]), Source()])
+    hub = Hub("s", lambda: next(made))
+    async with hub.subscribe() as a:
+        await take(a, 1)
+        assert not await hub.restart(timeout=0.1)
+        assert await take(a, 1) == [GAP]  # 受け手は切らない。映像が戻れば続きを受け取れる
+    await hub.close()
+
+
+async def test_restart_needs_a_running_stream():
+    hub = Hub("s", Source)
+    assert not hub.running
+    async with hub.subscribe():
+        assert hub.running
+    await hub.close()
+    assert not hub.running
+
+
+async def test_stopping_twice_still_waits_for_the_cleanup():
+    """止めている途中にもう一度止められても（アイドルの停止に続く close など）、起動の後始末を待ってから終わる。"""
+
+    class Slow(Source):
+        cleaned = False
+
+        async def start(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
+                self.cleaned = True
+                raise
+
+    source = Slow()
+    hub = Hub("s", lambda: source)
+    async with hub.subscribe():
+        await asyncio.sleep(0.01)
+        hub._task.cancel()
+        await asyncio.sleep(0.01)
+        await hub.close()
+        assert source.cleaned
+
+
+async def test_a_new_stream_is_not_taken_for_a_stalled_one(caplog):
+    _, source = numbered()
+    hub = Hub("s", source)
+    async with hub.subscribe() as a, hub.subscribe():  # 2 人目は、scrcpy が動き出す前につなぐ
+        await take(a, 1)
+    await asyncio.sleep(0.15)  # 受け手がいなくなって止まる
+    async with hub.subscribe() as a, hub.subscribe():
+        await take(a, 1)
+    await hub.close()
+    assert "no video" not in caplog.text

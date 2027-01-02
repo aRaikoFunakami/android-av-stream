@@ -65,6 +65,10 @@ class Capture:
                 self._count += latest is not None
                 self._changed.notify_all()
 
+    def forget(self) -> None:
+        """持っている絵を捨てる。映像の入れ替えを頼んだ直後に、止まる前の絵を返さないため。"""
+        self._frame = None
+
     async def jpeg(self, quality: int, *, new: bool, timeout: float) -> tuple[bytes, int, int]:
         """最新の 1 枚。new のときは次の 1 枚を待ち、来なければ（画面が止まっている）今の 1 枚を返す。"""
         async with self._changed:

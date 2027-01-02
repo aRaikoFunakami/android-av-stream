@@ -7,7 +7,7 @@ from conftest import packets, scrcpy_bytes
 
 from android_av_stream.scrcpy import DeviceNotFound, Scrcpy, require_device, split_nals
 
-KEY, CONFIG = 1 << 62, 1 << 63
+KEY, CONFIG = 1 << 61, 1 << 62
 SPS, PPS = b"\x00\x00\x00\x01\x67\x42", b"\x00\x00\x00\x01\x68\xce"
 IDR, P = b"\x00\x00\x00\x01\x65\x88", b"\x00\x00\x00\x01\x41\x9a"
 
@@ -32,6 +32,18 @@ async def test_packets_keep_device_time_and_carry_headers(device):
     got = await _read(device, [(CONFIG, SPS + PPS), (KEY | 1000, IDR), (2000, P), (KEY | 3000, SPS + PPS + IDR)])
     assert [(p.pts, p.key, p.data) for p in got] == [
         (1000, True, SPS + PPS + IDR), (2000, False, P), (3000, True, SPS + PPS + IDR)]
+
+
+async def test_a_restarted_encoder_does_not_shift_the_reading(device):
+    """回転や映像の更新のたびに、data の続かない 12 バイトの印が来る。"""
+    first, second = (scrcpy_bytes([(KEY | at, SPS + PPS + IDR)]) for at in (1000, 2000))
+    device.set(runs=[(first + second[5:], True)])  # 2 つ目は、先頭の 1 バイトとコーデックを除いた、印から
+    source = Scrcpy("emulator-5554", "video", [])
+    await source.start()
+    try:
+        assert [(p.pts, p.key) async for p in source.packets()] == [(1000, True), (2000, True)]
+    finally:
+        await source.stop()
 
 
 async def test_stop_removes_only_its_own_things(device):

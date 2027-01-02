@@ -231,7 +231,7 @@ def test_the_last_picture_is_sent_while_a_restarted_scrcpy_shows_nothing(client,
         ws.send_json({"url": relay.url, "audio": False})
         until(ws, state="publishing")
         before = len(device.calls("app_process"))
-        device.set(runs=[(b"\x00h264" + bytes(8), False)] * 3, live=0)
+        device.set(runs=[(b"\x00h264", False)] * 3, live=0)
         while len(device.calls("app_process")) == before:
             time.sleep(0.1)
         time.sleep(2)

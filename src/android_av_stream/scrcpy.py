@@ -21,11 +21,11 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-VERSION = "3.3.4"
+VERSION = "5.2"
 ADB_TIMEOUT = 15.0
 CONNECT_TIMEOUT = 8.0
 MAX_PACKET = 64 * 1024 * 1024  # これより長い見出しは、読む位置がずれている
-_CONFIG, _KEY = 1 << 63, 1 << 62
+_SESSION, _CONFIG, _KEY = 1 << 63, 1 << 62, 1 << 61
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,14 +173,14 @@ class Scrcpy:
     async def packets(self, audio: bool = False) -> AsyncIterator[Packet]:
         """映像か音のパケットを読む。scrcpy-server が終わったら、ただ終わる。"""
         try:
-            if audio:
-                if int.from_bytes(await self.reader.readexactly(4)) <= 1:  # コーデックの番号の代わりに 0 か 1 が来る
-                    raise RuntimeError(f"the device does not provide audio: {self.log}")
-            else:
-                await self.reader.readexactly(12)  # コーデック・幅・高さ。大きさは途中で変わるので使わない
+            codec = int.from_bytes(await self.reader.readexactly(4))
+            if audio and codec <= 1:  # コーデックの番号の代わりに 0 か 1 が来る
+                raise RuntimeError(f"the device does not provide audio: {self.log}")
             config = b""
             while True:
                 flags, size = struct.unpack(">QI", await self.reader.readexactly(12))
+                if flags & _SESSION:  # 圧縮を始め直した印。中身は幅と高さだけで、data は続かない。大きさは SPS にもある
+                    continue
                 if size > MAX_PACKET:
                     raise ConnectionError(f"broken packet header (size={size})")
                 data = await self.reader.readexactly(size)

@@ -18,6 +18,9 @@ def stamped(frame, at):
     return b"\x00\x00\x00\x01\x06\x05" + b"%016x" % at + b"\x80" + frame
 
 
+SESSION = struct.pack(">III", 1 << 31, 320, 240)  # 圧縮を始めるたびに、キーフレームの前に来る
+
+
 def send_packet(connection, flags, data):
     connection.sendall(struct.pack(">QI", flags, len(data)) + data)
 
@@ -60,7 +63,7 @@ elif args[0] == "shell" and "app_process" in args:
                         at = now_us()
                         if config.get("audio_bunched"):  # Android 標準の圧縮器は、処理がかたまると、ほぼ同じ時刻の音を続けて出す
                             at = at // 60_000 * 60_000 + at // 20_000 % 3 * 5
-                        send_packet(connection, 1 << 62 | at, b"\xfc" + b"%016x" % at)
+                        send_packet(connection, 1 << 61 | at, b"\xfc" + b"%016x" % at)
                         time.sleep(0.02)
             time.sleep(60)
         elif "control=true" in args and "video=false" in args:
@@ -77,17 +80,18 @@ elif args[0] == "shell" and "app_process" in args:
                 requests = server.accept()[0]
             if config.get("live"):  # 動いた後に止まる画面。時刻は手元の時計で、更新を頼まれたらキーフレームを返す
                 frames = [bytes.fromhex(f) for f in json.loads((root / "frames").read_text())]
-                connection.sendall(b"h264" + bytes(8))
+                connection.sendall(b"h264" + SESSION)
                 start = time.monotonic()
                 for i in range(config["live"]):
                     at, n = now_us(), i % len(frames)
-                    send_packet(connection, (1 << 62 if n == 0 else 0) | at, stamped(frames[n], at))
+                    send_packet(connection, (1 << 61 if n == 0 else 0) | at, stamped(frames[n], at))
                     time.sleep(1 / 30)
                 while requests.recv(1):
                     with open(root / "refreshes", "a") as f:
                         f.write(f"{time.monotonic() - start:.2f}\n")
+                    connection.sendall(SESSION)
                     at = now_us()
-                    send_packet(connection, 1 << 62 | at, stamped(frames[0], at))
+                    send_packet(connection, 1 << 61 | at, stamped(frames[0], at))
                 sys.exit()
             run = min(len([c for c in (root / "calls").read_text().splitlines() if "app_process" in c and "audio=true" not in c]),
                       len(config["closes"])) - 1

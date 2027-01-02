@@ -1,4 +1,4 @@
-"""端末の操作。メッセージの検証、scrcpy 3.x のバイト列、回転への追従、秘密の値の消去と、口の認証・排他。"""
+"""端末の操作。メッセージの検証、scrcpy のバイト列、回転への追従、秘密の値の消去と、口の認証・排他。"""
 
 import asyncio
 import struct
@@ -25,7 +25,7 @@ from android_av_stream.scrcpy import DeviceNotFound
 URL = "/api/ws/control/emulator-5554"
 
 
-def test_touch_layout_matches_scrcpy3():
+def test_touch_layout_matches_scrcpy():
     b = encode_touch("down", 10, 20, 1280, 800)
     assert len(b) == 32
     t, action, pid, x, y, w, h, pressure, _abtn, btns = struct.unpack(">BBqiiHHHII", b)

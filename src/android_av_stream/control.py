@@ -39,7 +39,7 @@ _KEYCODES = {
     "Home": 122, "End": 123,
 }
 
-# scrcpy 3.x の制御メッセージ種別
+# scrcpy の制御メッセージ種別
 _MSG_INJECT_KEYCODE, _MSG_INJECT_TEXT, _MSG_INJECT_TOUCH, _MSG_INJECT_SCROLL = 0, 1, 2, 3
 _MSG_SET_CLIPBOARD = 9
 
@@ -103,7 +103,7 @@ def encode_touch(action: str, x: int, y: int, w: int, h: int) -> bytes:
 
 
 def encode_scroll(x: int, y: int, w: int, h: int, vscroll: float) -> bytes:
-    """vscroll はノッチ数(-16..16). scrcpy 2.x/3.x のサーバは i16 固定小数を 16 倍して読むので、16 で割って送る."""
+    """vscroll はノッチ数(-16..16). scrcpy のサーバは i16 固定小数を 16 倍して読むので、16 で割って送る."""
     v = max(-1.0, min(1.0, vscroll / 16))
     return struct.pack(">BiiHHhhi", _MSG_INJECT_SCROLL, x, y, w, h, 0, int(v * 0x7FFF), 0)
 

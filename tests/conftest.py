@@ -23,7 +23,7 @@ SESSION = struct.pack(">III", 1 << 31, 320, 240)  # 圧縮を始めるたびに�
 
 
 def scrcpy_bytes(items: list[tuple[int, bytes]]) -> bytes:
-    """(flags と pts, 中身) を scrcpy の形にする。先頭は、準備完了の 1 バイトと映像の見出し 12 バイト。"""
+    """(flags と pts, 中身) を scrcpy の形にする。先頭は、準備完了の 1 バイトと映像の見出し（コーデック 4 バイトと、圧縮を始めた印 12 バイト）。"""
     return b"\x00" + b"h264" + SESSION + b"".join(struct.pack(">QI", f, len(d)) + d for f, d in items)
 
 

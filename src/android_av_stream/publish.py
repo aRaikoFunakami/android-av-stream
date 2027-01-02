@@ -228,8 +228,8 @@ class Publisher:
                     if self._output and self._ahead():
                         logger.warning("the clock of %s stopped for a while. reconnecting", self._hub.serial)
                         await self._drop()
-            if self._video_at > asked + REFRESH:
-                asks = 0  # また動いた
+            if self._video_at > asked + REFRESH or (self._video_at > asked and self._hub.stalled):
+                asks = 0  # また動いた。または、止まって長い。映像がまだ来るかを確かめる
             if now - self._video_at < STILL:
                 continue
             # 頼んだ直後に動いていたら、動く前の絵が残っている。絵が 1 枚になるまで頼み直す（1 枚にならない端末もありうるので 3 回まで）
@@ -237,7 +237,7 @@ class Publisher:
             if self._hub.gop and (asks == 0 or (asks < 3 and now > asked + REFRESH and len(self._hub.gop) > 1)):
                 asked, asks = now, asks + 1
                 await self._hub.refresh()
-            elif self._hub.gop and self._video_at < asked:  # 頼んでも来ない。scrcpy の映像だけが止まっているかもしれない
+            elif self._hub.gop and self._video_at < asked < now - REFRESH:  # 頼んでも来ない。scrcpy の映像だけが止まっているかもしれない
                 self._hub.restart_if_stalled()
             if now - self._sent_at >= REPEAT:
                 async with self._lock:

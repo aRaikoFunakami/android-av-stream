@@ -204,6 +204,24 @@ def test_password_in_the_url_is_never_shown(client, device, caplog):
     assert "hidden" not in json.dumps(status) and "hidden" not in caplog.text
 
 
+@pytest.mark.parametrize("answers", [True, False])
+def test_video_that_froze_while_the_screen_was_still_is_restarted(client, device, relay, monkeypatch, answers):
+    """止まった画面でも、ときどき更新を頼んで確かめる。応える scrcpy は入れ替えない。"""
+    monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 2.0)
+    phone(device, moving=20, audio=None)
+    with client.websocket_connect(PUBLISH) as ws:
+        ws.send_json({"url": relay.url, "audio": False})
+        until(ws, state="publishing")
+        while not (device.root / "refreshes").exists():
+            time.sleep(0.02)
+        time.sleep(0.5)
+        if not answers:
+            monkeypatch.setattr(hub_module.Scrcpy, "refresh", lambda self: asyncio.sleep(0))
+        before = len(device.calls("app_process"))
+        time.sleep(7)
+        assert (len(device.calls("app_process")) > before) is not answers
+
+
 def test_the_last_picture_is_sent_while_a_restarted_scrcpy_shows_nothing(client, device, relay, sent, monkeypatch):
     """画面が消えた端末は、scrcpy を起動し直しても絵を出さない。送るのをやめると、中継から配信が消える。"""
     monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 1.0)
@@ -424,5 +442,5 @@ def test_video_that_does_not_answer_a_refresh_is_restarted(client, device, relay
         ws.send_json({"url": relay.url, "audio": False})
         until(ws, state="publishing")
         before = len(device.calls("app_process"))
-        time.sleep(4)
+        time.sleep(7)  # 1.5 秒おきに 3 回頼んでから入れ替える
         assert len(device.calls("app_process")) > before

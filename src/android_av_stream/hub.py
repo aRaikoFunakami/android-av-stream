@@ -164,14 +164,20 @@ class Hub:
     def running(self) -> bool:
         return bool(self._task) and not self._task.done() and not self._task.cancelling()
 
+    @property
+    def silent(self) -> float:
+        """最後の映像から何秒たったか"""
+        return asyncio.get_running_loop().time() - self._last_packet
+
+    @property
+    def stalled(self) -> bool:
+        return self.silent >= STALL_TIMEOUT
+
     def restart_if_stalled(self) -> bool:
         """映像が長く来ていなければ、scrcpy を入れ替える。画面が動かないだけのこともあるが、見分けられない。"""
-        if not self.running or self._swap.is_set():
+        if not self.running or self._swap.is_set() or not self.stalled:
             return False
-        silent = asyncio.get_running_loop().time() - self._last_packet
-        if silent < STALL_TIMEOUT:
-            return False
-        logger.warning("no video from %s for %.0fs. restarting scrcpy-server", self.serial, silent)
+        logger.warning("no video from %s for %.0fs. restarting scrcpy-server", self.serial, self.silent)
         self._request_swap()
         return True
 

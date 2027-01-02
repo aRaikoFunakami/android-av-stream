@@ -1,6 +1,6 @@
 """外への口。仕様は README.md。
 
-ブラウザに直接見せない前提で作っている。映像とスクリーンショットの口には認証が無い。
+ブラウザに直接見せない前提で作っている。映像・スクリーンショット・入れ替えの口には認証が無い。
 """
 
 from __future__ import annotations
@@ -179,7 +179,7 @@ async def restart(serial: str, request: Request) -> dict[str, str]:
     if hub is None or not hub.running:
         raise HTTPException(404, f"No active stream for {serial}")
     if not await hub.restart(RESTART_TIMEOUT):
-        raise HTTPException(502, f"No new video from {serial} within {RESTART_TIMEOUT:g}s")
+        raise HTTPException(502, f"No new video from {serial} (waited up to {RESTART_TIMEOUT:g}s)")
     return {"serial": serial, "status": "restarted"}
 
 

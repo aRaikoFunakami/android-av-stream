@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from .capture import Capture
 from .control import Control
@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 NOT_FOUND, FORBIDDEN, BUSY, FAILED = 4004, 4403, 4009, 1011
 CAPTURE_TIMEOUT = 5.0
 AUTH_TIMEOUT = 5.0
+RESTART_TIMEOUT = 10.0  # 入れ替えた scrcpy から最初の絵が届くのを待つ時間
 SEND_TIMEOUT = 10.0  # 読まなくなった受け手を、いつまでも待たない。待つと端末の取り込みが止まらない
 SLOT_WAIT = 5.0  # 直前の操作の接続の後始末を待つ時間。画面の再読み込みで BUSY にしない
 CONTROL_IDLE_TIMEOUT = float(os.environ.get("CONTROL_IDLE_TIMEOUT", "600"))  # 入力が無いまま端末を占有し続けない
@@ -121,12 +122,13 @@ async def stream(websocket: WebSocket, serial: str) -> None:
 async def capture(websocket: WebSocket, serial: str) -> None:
     if not await _accept(websocket) or not await _check_device(websocket, serial):
         return
-    async with _hubs.setdefault(serial, Hub(serial)).subscribe() as subscription:
+    hub = _hubs.setdefault(serial, Hub(serial))
+    async with hub.subscribe() as subscription:
         session = Capture()
 
         async def answer() -> None:
             while True:
-                await _answer_capture(websocket, serial, session)
+                await _answer_capture(websocket, serial, session, hub)
 
         try:
             await _first(answer(), session.run(subscription))
@@ -136,7 +138,7 @@ async def capture(websocket: WebSocket, serial: str) -> None:
             pass
 
 
-async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -> None:
+async def _answer_capture(websocket: WebSocket, serial: str, session: Capture, hub: Hub) -> None:
     async def error(code: str, message: str) -> None:
         await websocket.send_json({"type": "error", "code": code, "message": message})
 
@@ -153,6 +155,8 @@ async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -
     quality = request.get("quality", 80)
     if not isinstance(quality, int) or not 1 <= quality <= 100:
         return await error("BAD_REQUEST", "quality must be an integer in 1..100")
+    if hub.restart_if_stalled():
+        session.forget()
     try:
         jpeg, width, height = await session.jpeg(
             quality, new=bool(request.get("wait_for_new_frame")), timeout=CAPTURE_TIMEOUT
@@ -164,6 +168,19 @@ async def _answer_capture(websocket: WebSocket, serial: str, session: Capture) -
         "serial": serial, "width": width, "height": height, "bytes": len(jpeg), "path": None,
     })
     await _send_bytes(websocket, jpeg)
+
+
+@app.post("/api/sessions/{serial}/restart")
+async def restart(serial: str, request: Request) -> dict[str, str]:
+    """端末の scrcpy-server を入れ替える。映像とスクリーンショットの受け手は切らない。"""
+    if "origin" in request.headers:  # WebSocket の口と同じく、ブラウザからの直接の要求を断る
+        raise HTTPException(403, "Forbidden")
+    hub = _hubs.get(serial)
+    if hub is None or not hub.running:
+        raise HTTPException(404, f"No active stream for {serial}")
+    if not await hub.restart(RESTART_TIMEOUT):
+        raise HTTPException(502, f"No new video from {serial} within {RESTART_TIMEOUT:g}s")
+    return {"serial": serial, "status": "restarted"}
 
 
 async def _authenticate(websocket: WebSocket, expected: str) -> bool:

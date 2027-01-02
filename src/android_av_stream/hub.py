@@ -1,4 +1,7 @@
-"""端末 1 台の映像を 1 つの scrcpy から取り、複数の受け手に配る。"""
+"""端末 1 台の映像を 1 つの scrcpy から取り、複数の受け手に配る。
+
+scrcpy が落ちたときと、映像が来なくなって入れ替えを頼まれたときは、受け手を切らずに scrcpy だけを起動し直す。
+"""
 
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ IDLE_TIMEOUT = float(os.environ.get("STREAM_IDLE_TIMEOUT_SEC", "5"))  # 受け�
 MAX_ATTEMPTS = 5  # 1 コマも届かないまま、続けて失敗してよい回数
 RETRY_DELAY = 1.0
 MAX_BACKLOG = 200  # 受け手 1 人に溜めるコマ数。30fps で約 6 秒
+# これだけ映像が来なければ、止まったとみなす。画面が動かない間も映像は来ないので、見張って入れ替えることはしない
+STALL_TIMEOUT = 60.0
 MAX_GOP_BYTES = 32 * 1024 * 1024  # キーフレームの間隔の指定を守らない端末で、メモリを使い切らない
 
 VIDEO_OPTIONS = [
@@ -86,6 +91,10 @@ class Hub:
         self._task: asyncio.Task | None = None
         self._idle: asyncio.TimerHandle | None = None
         self._lock = asyncio.Lock()
+        self._swap = asyncio.Event()  # 今の scrcpy をやめて起動し直す合図
+        self._fresh = asyncio.Event()  # 今の scrcpy からキーフレームが届いた
+        self._failures = 0  # 1 コマも届かないまま、続けて失敗した回数
+        self._last_packet = 0.0
 
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[Subscription]:
@@ -97,6 +106,8 @@ class Hub:
                 await asyncio.wait([self._task])
             if self._task is None or self._task.done():
                 self._task = asyncio.create_task(self._run(), name=f"hub-{self.serial}")
+            else:
+                self.restart_if_stalled()
             subscription = Subscription(self._gop)
             self._subscriptions.add(subscription)
         try:
@@ -113,25 +124,84 @@ class Hub:
             self._task.cancel()
             await asyncio.wait([self._task])
 
+    @property
+    def running(self) -> bool:
+        return bool(self._task) and not self._task.done() and not self._task.cancelling()
+
+    def restart_if_stalled(self) -> bool:
+        """映像が長く来ていなければ、scrcpy を入れ替える。画面が動かないだけのこともあるが、見分けられない。"""
+        if not self.running or self._swap.is_set():
+            return False
+        silent = asyncio.get_running_loop().time() - self._last_packet
+        if silent < STALL_TIMEOUT:
+            return False
+        logger.warning("no video from %s for %.0fs. restarting scrcpy-server", self.serial, silent)
+        self._request_swap()
+        return True
+
+    async def restart(self, timeout: float) -> bool:
+        """scrcpy を入れ替え、新しいキーフレームを待つ。受け手は切らない。timeout までに届かなければ False。"""
+        if not self.running:
+            return False
+        self._request_swap()
+        arrived = asyncio.create_task(self._fresh.wait())
+        try:  # 配信が終わったら（受け手がいなくなった、あきらめた）、待つのをやめる
+            await asyncio.wait([arrived, self._task], timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            return arrived.done()
+        finally:
+            arrived.cancel()
+
+    def _request_swap(self) -> None:
+        self._gop, self._gop_bytes = [], 0  # 入れ替えが終わる前につないだ人に、古い絵を渡さない
+        self._fresh.clear()
+        self._swap.set()
+
+    async def _read(self, source: Scrcpy) -> None:
+        try:
+            await source.start()
+            logger.info("video started on %s", self.serial)
+            async for packet in source.packets():
+                self._failures = 0
+                self._last_packet = asyncio.get_running_loop().time()
+                if packet.key and not self._swap.is_set():  # 入れ替えを頼まれた後の絵は、やめる方の scrcpy のもの
+                    self._fresh.set()
+                self._publish(packet)
+        finally:  # ここで配る。_run に戻ってからだと、その間に受け手が途切れる前の絵を読む
+            self._publish(GAP)
+
     async def _run(self) -> None:
         """scrcpy を動かし続ける。落ちたら起動し直し、続けて失敗したら受け手に伝えて終わる。"""
-        failures, error = 0, "stopped"
+        error = "stopped"
+        self._failures = 0
         try:
             while True:
                 source = self._source()
+                self._swap.clear()
+                self._last_packet = asyncio.get_running_loop().time()  # 起動の時間を、止まっていた時間に数えない
+                swapped = False
+                reading = asyncio.create_task(self._read(source))
+                swap = asyncio.create_task(self._swap.wait())
                 try:
-                    await source.start()
-                    logger.info("video started on %s", self.serial)
-                    async for packet in source.packets():
-                        failures = 0
-                        self._publish(packet)
+                    try:
+                        await asyncio.wait([reading, swap], return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        reading.cancel()
+                        swap.cancel()
+                        await asyncio.wait([reading, swap])
+                    swapped = self._swap.is_set()
+                    failure = None if reading.cancelled() else reading.exception()
+                    if failure and not swapped:
+                        raise failure
                     error = f"scrcpy-server on {self.serial} closed the stream: {source.log}"
                 except (OSError, RuntimeError, ValueError) as e:
                     error = str(e)
                 finally:
-                    self._publish(GAP)
                     await source.stop()
-                failures += 1
+                if swapped:  # 頼まれた入れ替えは、失敗に数えない
+                    logger.info("video on %s is being restarted on request", self.serial)
+                    continue
+                self._failures += 1
+                failures = self._failures
                 logger.warning("video on %s stopped (%d/%d): %s", self.serial, failures, MAX_ATTEMPTS, error)
                 if failures >= MAX_ATTEMPTS:
                     return

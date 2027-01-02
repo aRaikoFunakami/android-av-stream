@@ -192,3 +192,50 @@ def test_bad_capture_requests_are_answered(client, device, bad):
         assert ws.receive_json()["code"] == "BAD_REQUEST"
         ws.send_json({"type": "capture", "format": "png"})
         assert ws.receive_json()["code"] == "UNSUPPORTED_FORMAT"
+
+
+def test_stalled_video_is_replaced_before_a_capture(client, device, monkeypatch):
+    """scrcpy が動いたまま映像だけ来なくなったら、撮影をきっかけに入れ替え、古い絵を今の画面として返さない。"""
+    monkeypatch.setattr(hub_module, "STALL_TIMEOUT", 0.5)
+    device.set(runs=[(scrcpy_bytes(clip("red")), False), (scrcpy_bytes(clip("blue")), False)])
+    with client.websocket_connect("/api/ws/capture/emulator-5554") as ws:
+        assert color(shot(ws)[1])[1][0] > 200
+        time.sleep(0.6)
+        deadline = time.time() + 15
+        while (jpeg := shot(ws)[1]) is None and time.time() < deadline:  # 新しい絵が届くまでは CAPTURE_TIMEOUT
+            pass
+        assert color(jpeg)[1][2] > 200, "止まる前の絵を返した"
+    assert len(device.calls("app_process")) >= 2
+
+
+def test_restart_replaces_scrcpy_without_closing_receivers(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False), (scrcpy_bytes(clip("blue")), False)])
+    red = [nal for p in packets("red") for nal in split_nals(p)]
+    blue = [nal for p in packets("blue") for nal in split_nals(p)]
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws:
+        assert [ws.receive_bytes() for _ in red] == red
+        response = client.post("/api/sessions/emulator-5554/restart")
+        assert (response.status_code, response.json()) == (200, {"serial": "emulator-5554", "status": "restarted"})
+        assert [ws.receive_bytes() for _ in blue] == blue
+        assert len(device.calls("pkill")) == 1 and len(device.calls("app_process")) == 2
+
+
+def test_restart_without_a_stream_is_404(client):
+    assert client.post("/api/sessions/emulator-5554/restart").status_code == 404
+
+
+def test_restart_is_502_when_no_video_comes(client, device, monkeypatch):
+    monkeypatch.setattr(app_module, "RESTART_TIMEOUT", 0.5)
+    device.set(runs=[(scrcpy_bytes(clip("red")), False), (scrcpy_bytes([]), False)])
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws:
+        ws.receive_bytes()
+        assert client.post("/api/sessions/emulator-5554/restart").status_code == 502
+
+
+def test_restart_from_a_browser_is_refused(client, device):
+    device.set(runs=[(scrcpy_bytes(clip("red")), False)])
+    with client.websocket_connect("/api/ws/stream/emulator-5554") as ws:
+        ws.receive_bytes()
+        response = client.post("/api/sessions/emulator-5554/restart", headers={"origin": "http://evil.example"})
+        assert response.status_code == 403
+    assert len(device.calls("app_process")) == 1

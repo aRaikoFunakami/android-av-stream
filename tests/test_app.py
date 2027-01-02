@@ -16,7 +16,7 @@ from android_av_stream.capture import Capture
 from android_av_stream.hub import Subscription
 from android_av_stream.scrcpy import Packet, split_nals
 
-KEY = 1 << 62
+KEY = 1 << 61
 
 
 def clip(name, start=0):

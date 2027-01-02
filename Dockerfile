@@ -35,8 +35,8 @@ RUN uv run --frozen ruff check . && uv run --frozen pytest -q -n 4
 
 FROM python:3.13-slim-trixie
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends adb >/dev/null && rm -rf /var/lib/apt/lists/*
-ADD --checksum=sha256:8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e --chmod=644 \
-  https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4 /app/scrcpy-server.jar
+ADD --checksum=sha256:24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56 --chmod=644 \
+  https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-server-v5.2 /app/scrcpy-server.jar
 COPY --from=ffmpeg /opt/ffmpeg/lib/ /opt/ffmpeg/lib/
 COPY --from=ffmpeg /opt/ffmpeg/licenses/ /licenses/ffmpeg/
 COPY THIRD_PARTY_LICENSES.md /licenses/

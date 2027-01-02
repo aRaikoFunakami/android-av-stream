@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-from .scrcpy import DeviceNotFound, Packet, Scrcpy, require_device
+from .scrcpy import DeviceNotFound, Packet, Scrcpy, _finish, require_device
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,7 @@ class Hub:
             if self._task and self._task.cancelling():  # 止めている途中。終わってから起動し直す
                 await asyncio.wait([self._task])
             if self._task is None or self._task.done():
+                self._last_packet = asyncio.get_running_loop().time()  # 前の配信の時刻で、止まっていると見ない
                 self._task = asyncio.create_task(self._run(), name=f"hub-{self.serial}")
             else:
                 self.restart_if_stalled()
@@ -187,7 +188,8 @@ class Hub:
                     finally:
                         reading.cancel()
                         swap.cancel()
-                        await asyncio.wait([reading, swap])
+                        # 続けて取り消されても待つ。待たないと、起動の後始末と下の stop が同時に走り、close が後始末の前に返る
+                        await _finish(asyncio.wait([reading, swap]))
                     swapped = self._swap.is_set()
                     failure = None if reading.cancelled() else reading.exception()
                     if failure and not swapped:

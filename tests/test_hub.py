@@ -199,3 +199,39 @@ async def test_restart_needs_a_running_stream():
         assert hub.running
     await hub.close()
     assert not hub.running
+
+
+async def test_stopping_twice_still_waits_for_the_cleanup():
+    """止めている途中にもう一度止められても（アイドルの停止に続く close など）、起動の後始末を待ってから終わる。"""
+
+    class Slow(Source):
+        cleaned = False
+
+        async def start(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
+                self.cleaned = True
+                raise
+
+    source = Slow()
+    hub = Hub("s", lambda: source)
+    async with hub.subscribe():
+        await asyncio.sleep(0.01)
+        hub._task.cancel()
+        await asyncio.sleep(0.01)
+        await hub.close()
+        assert source.cleaned
+
+
+async def test_a_new_stream_is_not_taken_for_a_stalled_one(caplog):
+    _, source = numbered()
+    hub = Hub("s", source)
+    async with hub.subscribe() as a, hub.subscribe():  # 2 人目は、scrcpy が動き出す前につなぐ
+        await take(a, 1)
+    await asyncio.sleep(0.15)  # 受け手がいなくなって止まる
+    async with hub.subscribe() as a, hub.subscribe():
+        await take(a, 1)
+    await hub.close()
+    assert "no video" not in caplog.text

@@ -9,10 +9,10 @@ ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde24
 RUN curl -sSfLO https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz \
  && echo "$FFMPEG_SHA256  ffmpeg-$FFMPEG.tar.xz" | sha256sum -c - \
  && tar xf ffmpeg-$FFMPEG.tar.xz --one-top-level=ffmpeg --strip-components=1
-# 使う機能だけを有効にする。--enable-gpl / --enable-version3 / --enable-nonfree は付けない（ライセンスが変わる）
+# 使う機能だけを有効にする（rtsp の demuxer は、テストが中継から受けるのに使う）。--enable-gpl / --enable-version3 / --enable-nonfree は付けない（ライセンスが変わる）
 RUN cd ffmpeg && ./configure --prefix=/opt/ffmpeg --enable-shared --disable-static --disable-programs --disable-doc --disable-debug \
-      --disable-autodetect --disable-everything \
-      --enable-demuxer=h264 --enable-parser=h264 --enable-decoder=h264 --enable-encoder=mjpeg > /src/configure.txt \
+      --disable-autodetect --disable-everything --enable-network \
+      --enable-protocol=tcp,udp,rtp --enable-muxer=rtsp,rtp --enable-demuxer=h264,rtsp --enable-parser=h264 --enable-decoder=h264 --enable-encoder=mjpeg > /src/configure.txt \
  && grep -qx "License: LGPL version 2.1 or later" /src/configure.txt \
  && { make -j"$(nproc | awk '{print ($1 > 3) ? 3 : $1}')" >/dev/null 2>/src/make.err || { tail -20 /src/make.err; exit 1; }; } \
  && make install >/dev/null && mkdir -p /opt/ffmpeg/licenses && cp COPYING.LGPLv2.1 LICENSE.md /src/configure.txt /opt/ffmpeg/licenses/
@@ -28,6 +28,7 @@ COPY src ./src
 RUN uv sync -q --frozen --no-dev --no-editable
 
 FROM deps AS test
+COPY --from=bluenviron/mediamtx:1.23.0 /mediamtx /bin/mediamtx
 RUN uv sync -q --frozen
 COPY tests ./tests
 RUN uv run --frozen ruff check . && uv run --frozen pytest -q -n 4

@@ -30,7 +30,7 @@ _CONFIG, _KEY = 1 << 63, 1 << 62
 
 @dataclass(frozen=True, slots=True)
 class Packet:
-    """圧縮された 1 コマ。pts は端末の時計（マイクロ秒）。key のときは SPS / PPS も data に入っている。"""
+    """圧縮された 1 コマ。pts は端末の時計（マイクロ秒）。映像で key のときは SPS / PPS も data に入っている。"""
 
     pts: int
     key: bool
@@ -104,6 +104,7 @@ class Scrcpy:
         self.scid = f"{secrets.randbits(31):08x}"
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
+        self._control: asyncio.StreamWriter | None = None  # 映像の更新を頼む口（映像用で control=true のときだけ）
         self._jar = f"/data/local/tmp/android-av-stream-{role}.jar"
         self._port: int | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -154,6 +155,8 @@ class Scrcpy:
                 reader, writer = await asyncio.open_connection(host, self._port)
                 await reader.readexactly(1)
                 self.reader, self.writer = reader, writer
+                if "video=false" not in self.options and "control=true" in self.options:
+                    self._control = (await asyncio.open_connection(host, self._port))[1]
                 return
             except (OSError, asyncio.IncompleteReadError):
                 await asyncio.sleep(0.2)
@@ -161,10 +164,20 @@ class Scrcpy:
                 if writer and self.writer is not writer:
                     writer.close()
 
-    async def packets(self) -> AsyncIterator[Packet]:
-        """映像のパケットを読む。scrcpy-server が終わったら、ただ終わる。"""
+    async def refresh(self) -> None:
+        """今の画面のキーフレームを頼む。画面が止まっていても届く。"""
+        if self._control:
+            self._control.write(b"\x11")  # RESET_VIDEO
+            await self._control.drain()
+
+    async def packets(self, audio: bool = False) -> AsyncIterator[Packet]:
+        """映像か音のパケットを読む。scrcpy-server が終わったら、ただ終わる。"""
         try:
-            await self.reader.readexactly(12)  # コーデック・幅・高さ。大きさは途中で変わるので使わない
+            if audio:
+                if int.from_bytes(await self.reader.readexactly(4)) <= 1:  # コーデックの番号の代わりに 0 か 1 が来る
+                    raise RuntimeError(f"the device does not provide audio: {self.log}")
+            else:
+                await self.reader.readexactly(12)  # コーデック・幅・高さ。大きさは途中で変わるので使わない
             config = b""
             while True:
                 flags, size = struct.unpack(">QI", await self.reader.readexactly(12))
@@ -173,6 +186,9 @@ class Scrcpy:
                 data = await self.reader.readexactly(size)
                 if flags & _CONFIG:
                     config = data
+                    continue
+                if audio:
+                    yield Packet(flags & (_KEY - 1), True, data)
                     continue
                 key = bool(flags & _KEY)
                 # SPS / PPS を自分で付ける端末と、付けない端末がある
@@ -187,6 +203,9 @@ class Scrcpy:
         await _finish(self._stop())
 
     async def _stop(self) -> None:
+        if self._control:
+            self._control.close()
+            self._control = None
         if self.writer:
             self.writer.close()
             try:  # 送り残し（クリップボードの消去など）を出し切ってから、端末側を止める

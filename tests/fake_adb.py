@@ -3,9 +3,24 @@ import json
 import os
 import signal
 import socket
+import struct
 import sys
 import time
 from pathlib import Path
+
+
+def now_us():
+    return time.monotonic_ns() // 1000 + config.get("uptime_us", 0)
+
+
+def stamped(frame, at):
+    """撮った時刻を、絵に影響しない NAL（SEI）に書いて付ける。受けた側で、時刻がずれていないかを照らす。"""
+    return b"\x00\x00\x00\x01\x06\x05" + b"%016x" % at + b"\x80" + frame
+
+
+def send_packet(connection, flags, data):
+    connection.sendall(struct.pack(">QI", flags, len(data)) + data)
+
 
 root = Path(os.environ["FAKE_ADB_ROOT"])
 config = json.loads((root / "config.json").read_text())
@@ -37,7 +52,18 @@ elif args[0] == "shell" and "app_process" in args:
     with socket.create_server(("127.0.0.1", int((root / scid).read_text()))) as server:
         server.accept()[0].close()  # 準備ができる前の adb forward は、受け付けてすぐ閉じる
         connection = server.accept()[0]
-        if "control=true" in args:
+        if "audio=true" in args:
+            if (root / "audio").exists():
+                connection.sendall((root / "audio").read_bytes())
+                if config.get("audio_rate"):  # 実際の速さで送り続ける。時刻は手元の時計
+                    for _ in range(3000):
+                        at = now_us()
+                        if config.get("audio_bunched"):  # Android 標準の圧縮器は、処理がかたまると、ほぼ同じ時刻の音を続けて出す
+                            at = at // 60_000 * 60_000 + at // 20_000 % 3 * 5
+                        send_packet(connection, 1 << 62 | at, b"\xfc" + b"%016x" % at)
+                        time.sleep(0.02)
+            time.sleep(60)
+        elif "control=true" in args and "video=false" in args:
             connection.sendall(b"\x00")
             with open(root / "control", "ab", buffering=0) as f:
                 if config.get("control_dies"):
@@ -46,7 +72,25 @@ elif args[0] == "shell" and "app_process" in args:
                 while data := connection.recv(4096):
                     f.write(data)
         else:
-            run = min(run, len(config["closes"]) - 1)
-            connection.sendall((root / f"run{run}").read_bytes())
+            connection.sendall(b"\x00")  # 本物と同じく、映像の口がつながったらすぐ 1 バイト送る
+            if "control=true" in args:
+                requests = server.accept()[0]
+            if config.get("live"):  # 動いた後に止まる画面。時刻は手元の時計で、更新を頼まれたらキーフレームを返す
+                frames = [bytes.fromhex(f) for f in json.loads((root / "frames").read_text())]
+                connection.sendall(b"h264" + bytes(8))
+                start = time.monotonic()
+                for i in range(config["live"]):
+                    at, n = now_us(), i % len(frames)
+                    send_packet(connection, (1 << 62 if n == 0 else 0) | at, stamped(frames[n], at))
+                    time.sleep(1 / 30)
+                while requests.recv(1):
+                    with open(root / "refreshes", "a") as f:
+                        f.write(f"{time.monotonic() - start:.2f}\n")
+                    at = now_us()
+                    send_packet(connection, 1 << 62 | at, stamped(frames[0], at))
+                sys.exit()
+            run = min(len([c for c in (root / "calls").read_text().splitlines() if "app_process" in c and "audio=true" not in c]),
+                      len(config["closes"])) - 1
+            connection.sendall((root / f"run{run}").read_bytes()[1:])
             if not config["closes"][run]:
                 time.sleep(60)

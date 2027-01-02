@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -25,7 +26,8 @@ STALL_TIMEOUT = 60.0
 MAX_GOP_BYTES = 32 * 1024 * 1024  # キーフレームの間隔の指定を守らない端末で、メモリを使い切らない
 
 VIDEO_OPTIONS = [
-    "audio=false", "control=false", "max_size=1080", "max_fps=30", "video_bit_rate=4000000",
+    "audio=false", "control=true", "clipboard_autosync=false", "power_on=false",
+    "max_size=1080", "max_fps=30", "video_bit_rate=4000000",
     "video_codec_options=i-frame-interval=1,prepend-header-to-sync-frames=1",
 ]
 
@@ -34,6 +36,24 @@ GAP = Packet(0, False, b"")  # 映像が途切れた印。これより前の絵�
 
 class StreamEnded(ConnectionError):
     """端末の映像を続けられない。"""
+
+
+class Clock:
+    """端末の今の時刻（マイクロ秒）。「届いた時刻 − 撮った時刻」の、直近の最小の差から求める。"""
+
+    WINDOW = 5.0  # 端末が眠ると端末の時計だけが止まるので、古い差を使い続けない
+
+    def __init__(self) -> None:
+        self._least = [float("inf")] * 2  # 1 つ前の窓と、今の窓の最小
+        self._turned = 0.0
+
+    def seen(self, pts: int, now: float) -> None:
+        if now - self._turned > self.WINDOW:
+            self._least, self._turned = [self._least[1], float("inf")], now
+        self._least[1] = min(self._least[1], now * 1e6 - pts)
+
+    def now(self, now: float) -> int:
+        return round(now * 1e6 - min(self._least))
 
 
 class Subscription:
@@ -95,6 +115,21 @@ class Hub:
         self._fresh = asyncio.Event()  # 今の scrcpy からキーフレームが届いた
         self._failures = 0  # 1 コマも届かないまま、続けて失敗した回数
         self._last_packet = 0.0
+        self.clock = Clock()
+        self._current: Scrcpy | None = None  # 映像を受け取っている scrcpy
+
+    @property
+    def gop(self) -> list[Packet]:
+        """最後のキーフレームから今までのコマ。復号すると今の画面になる。"""
+        return list(self._gop)
+
+    async def refresh(self) -> None:
+        """今の画面のキーフレームを頼む。届いた絵は、ふつうの映像として配る。"""
+        if self._current:
+            try:
+                await self._current.refresh()
+            except OSError as e:  # 映像のほうでも気づき、起動し直す
+                logger.debug("could not refresh %s: %s", self.serial, e)
 
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[Subscription]:
@@ -129,14 +164,20 @@ class Hub:
     def running(self) -> bool:
         return bool(self._task) and not self._task.done() and not self._task.cancelling()
 
+    @property
+    def silent(self) -> float:
+        """最後の映像から何秒たったか"""
+        return asyncio.get_running_loop().time() - self._last_packet
+
+    @property
+    def stalled(self) -> bool:
+        return self.silent >= STALL_TIMEOUT
+
     def restart_if_stalled(self) -> bool:
         """映像が長く来ていなければ、scrcpy を入れ替える。画面が動かないだけのこともあるが、見分けられない。"""
-        if not self.running or self._swap.is_set():
+        if not self.running or self._swap.is_set() or not self.stalled:
             return False
-        silent = asyncio.get_running_loop().time() - self._last_packet
-        if silent < STALL_TIMEOUT:
-            return False
-        logger.warning("no video from %s for %.0fs. restarting scrcpy-server", self.serial, silent)
+        logger.warning("no video from %s for %.0fs. restarting scrcpy-server", self.serial, self.silent)
         self._request_swap()
         return True
 
@@ -160,20 +201,24 @@ class Hub:
     async def _read(self, source: Scrcpy) -> None:
         try:
             await source.start()
+            self._current = source
             logger.info("video started on %s", self.serial)
             async for packet in source.packets():
                 self._failures = 0
                 self._last_packet = asyncio.get_running_loop().time()
+                self.clock.seen(packet.pts, time.monotonic())
                 if packet.key and not self._swap.is_set():  # 入れ替えを頼まれた後の絵は、やめる方の scrcpy のもの
                     self._fresh.set()
                 self._publish(packet)
         finally:  # ここで配る。_run に戻ってからだと、その間に受け手が途切れる前の絵を読む
+            self._current = None
             self._publish(GAP)
 
     async def _run(self) -> None:
         """scrcpy を動かし続ける。落ちたら起動し直し、続けて失敗したら受け手に伝えて終わる。"""
         error = "stopped"
         self._failures = 0
+        self.clock = Clock()  # 前の配信の後に、端末が再起動していることがある
         try:
             while True:
                 source = self._source()

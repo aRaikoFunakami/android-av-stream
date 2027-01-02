@@ -20,12 +20,13 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from .capture import Capture
 from .control import Control
 from .hub import Hub, StreamEnded
+from .publish import Publisher
 from .scrcpy import DeviceNotFound, require_device, split_nals
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-NOT_FOUND, FORBIDDEN, BUSY, FAILED = 4004, 4403, 4009, 1011
+BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY, FAILED = 4000, 4004, 4403, 4009, 1011
 CAPTURE_TIMEOUT = 5.0
 AUTH_TIMEOUT = 5.0
 RESTART_TIMEOUT = 10.0  # 入れ替えた scrcpy から最初の絵が届くのを待つ時間
@@ -35,6 +36,7 @@ CONTROL_IDLE_TIMEOUT = float(os.environ.get("CONTROL_IDLE_TIMEOUT", "600"))  # �
 
 _hubs: dict[str, Hub] = {}
 _controlling: set[str] = set()
+_publishing: set[str] = set()
 
 
 @asynccontextmanager
@@ -170,6 +172,57 @@ async def _answer_capture(websocket: WebSocket, serial: str, session: Capture, h
     await _send_bytes(websocket, jpeg)
 
 
+async def _take_slot(slots: set[str], serial: str) -> bool:
+    """1 端末につき 1 接続にする。直前の接続の後始末が終わるのを少し待つ。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SLOT_WAIT
+    while serial in slots and loop.time() < deadline:
+        await asyncio.sleep(0.1)
+    if serial in slots:
+        return False
+    slots.add(serial)
+    return True
+
+
+@app.websocket("/api/ws/publish/{serial}")
+async def publish(websocket: WebSocket, serial: str) -> None:
+    """端末の画面と音を RTSP で送る。つないでいる間だけ送る。"""
+    if not await _accept(websocket):
+        return
+    try:
+        request = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=AUTH_TIMEOUT))
+    except (TimeoutError, json.JSONDecodeError, KeyError):
+        request = None
+    except WebSocketDisconnect:
+        return
+    url, audio = (request.get("url"), request.get("audio", True)) if isinstance(request, dict) else (None, None)
+    if not isinstance(url, str) or not url.startswith("rtsp://") or not isinstance(audio, bool):
+        return await _close(websocket, BAD_REQUEST, 'expected {"url": "rtsp://...", "audio": true}')
+    if not await _check_device(websocket, serial):
+        return
+    if not await _take_slot(_publishing, serial):
+        return await _close(websocket, BUSY, "Device is already being published")
+
+    async def until_client_leaves() -> None:
+        while (await websocket.receive())["type"] != "websocket.disconnect":
+            pass
+
+    async def notify(status: dict) -> None:
+        try:
+            await asyncio.wait_for(websocket.send_json(status), timeout=SEND_TIMEOUT)
+        except TimeoutError:
+            raise StreamEnded("receiver stopped reading") from None
+
+    try:
+        await _first(Publisher(_hubs.setdefault(serial, Hub(serial)), url, audio, notify).run(), until_client_leaves())
+    except StreamEnded as e:
+        await _close(websocket, FAILED, str(e))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _publishing.discard(serial)
+
+
 @app.post("/api/sessions/{serial}/restart")
 async def restart(serial: str, request: Request) -> dict[str, str]:
     """端末の scrcpy-server を入れ替える。映像とスクリーンショットの受け手は切らない。"""
@@ -202,13 +255,8 @@ async def control(websocket: WebSocket, serial: str) -> None:
         return await _close(websocket, FORBIDDEN, "Forbidden")
     if not await _check_device(websocket, serial):
         return
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + SLOT_WAIT
-    while serial in _controlling and loop.time() < deadline:
-        await asyncio.sleep(0.1)
-    if serial in _controlling:
+    if not await _take_slot(_controlling, serial):
         return await _close(websocket, BUSY, "Device is already being controlled")
-    _controlling.add(serial)
     client = Control(serial)
 
     async def serve() -> None:
